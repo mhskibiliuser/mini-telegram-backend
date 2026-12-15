@@ -1,13 +1,14 @@
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
+const crypto = require("crypto");
 const { TelegramClient } = require("teleproto");
 const { StringSession } = require("teleproto/sessions");
 
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-15-diagnostic-refresh-1";
+const DEPLOYMENT_VERSION = "2026-12-15-login-v1";
 
 app.disable("x-powered-by");
 app.use(cors({
@@ -15,27 +16,56 @@ app.use(cors({
   methods: ["GET", "POST", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"]
 }));
-app.use(express.json({ limit: "32kb" }));
+app.use(express.json({ limit: "16kb" }));
 
-const pool = process.env.DATABASE_URL
-  ? new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
-      max: 3,
-      connectionTimeoutMillis: 10000
-    })
-  : null;
+const pool = process.env.DATABASE_URL ? new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 3,
+  connectionTimeoutMillis: 10000
+}) : null;
 
 function encryptionKeyIsValid() {
   return /^[a-fA-F0-9]{64}$/.test(process.env.SESSION_ENCRYPTION_KEY || "");
 }
-
 function accessKeyIsValid() {
   return typeof process.env.MINI_TELEGRAM_ACCESS_KEY === "string" &&
     process.env.MINI_TELEGRAM_ACCESS_KEY.length >= 14;
 }
+function credentialsValid() {
+  return /^\d+$/.test(process.env.TG_API_ID || "") && Boolean(process.env.TG_API_HASH);
+}
+function encryptSession(value) {
+  const key = Buffer.from(process.env.SESSION_ENCRYPTION_KEY, "hex");
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  return ["v1", iv.toString("base64"), cipher.getAuthTag().toString("base64"), encrypted.toString("base64")].join(".");
+}
+function decryptSession(value) {
+  const [version, iv, tag, data] = String(value).split(".");
+  if (version !== "v1" || !iv || !tag || !data) throw new Error("Invalid stored session");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", Buffer.from(process.env.SESSION_ENCRYPTION_KEY, "hex"), Buffer.from(iv, "base64"));
+  decipher.setAuthTag(Buffer.from(tag, "base64"));
+  return Buffer.concat([decipher.update(Buffer.from(data, "base64")), decipher.final()]).toString("utf8");
+}
+function safeEqual(a, b) {
+  const aa = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(b || ""));
+  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+}
+function requireAccess(req, res, next) {
+  if (!accessKeyIsValid()) return res.status(503).json({ error: "Backend access is not configured." });
+  const supplied = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  if (!safeEqual(supplied, process.env.MINI_TELEGRAM_ACCESS_KEY)) return res.status(401).json({ error: "Unauthorized." });
+  next();
+}
 
 let databaseReady = false;
+let telegramClient = null;
+let pending = null;
+let loginStatus = "logged_out";
+let lastLoginAttempt = 0;
 
 async function initializeDatabase() {
   if (!pool) return;
@@ -48,58 +78,186 @@ async function initializeDatabase() {
   `);
   databaseReady = true;
 }
+async function saveSession(client) {
+  const session = client.session.save();
+  if (!session) throw new Error("Telegram did not produce a persistent session.");
+  await pool.query(
+    "INSERT INTO telegram_sessions (id, encrypted_session, updated_at) VALUES (1, $1, NOW()) ON CONFLICT (id) DO UPDATE SET encrypted_session = EXCLUDED.encrypted_session, updated_at = NOW()",
+    [encryptSession(session)]
+  );
+}
+async function restoreSession() {
+  if (!pool || !databaseReady || !encryptionKeyIsValid() || !credentialsValid()) return;
+  const result = await pool.query("SELECT encrypted_session FROM telegram_sessions WHERE id = 1");
+  if (!result.rowCount) return;
+  const session = decryptSession(result.rows[0].encrypted_session);
+  const client = new TelegramClient(new StringSession(session), Number(process.env.TG_API_ID), process.env.TG_API_HASH, {});
+  await client.connect();
+  if (await client.checkAuthorization()) {
+    telegramClient = client;
+    loginStatus = "logged_in";
+    console.log("Telegram session restored");
+  } else {
+    await client.disconnect().catch(() => {});
+    loginStatus = "logged_out";
+  }
+}
+function createWaiter() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+function clearPending(error) {
+  if (!pending) return;
+  const p = pending;
+  pending = null;
+  if (p.codeWaiter) p.codeWaiter.reject(error || new Error("Login cancelled"));
+  if (p.passwordWaiter) p.passwordWaiter.reject(error || new Error("Login cancelled"));
+}
 
-app.get("/", (_req, res) => {
-  res.json({
-    service: "Mini Telegram Backend",
-    deploymentVersion: DEPLOYMENT_VERSION,
-    status: "online",
-    message: "Backend is running. Login setup is being prepared."
-  });
-});
+app.get("/", (_req, res) => res.json({
+  service: "Mini Telegram Backend",
+  deploymentVersion: DEPLOYMENT_VERSION,
+  status: "online"
+}));
+app.get("/health", (_req, res) => res.json({ status: "ok", deploymentVersion: DEPLOYMENT_VERSION, databaseReady }));
 
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", deploymentVersion: DEPLOYMENT_VERSION, databaseReady });
-});
-
-// Reports configuration status only. Never returns credentials or session data.
 app.get("/api/telegram-check", async (_req, res) => {
   let databaseConnected = false;
   if (pool) {
-    try {
-      await pool.query("SELECT 1");
-      databaseConnected = true;
-    } catch {
-      databaseReady = false;
-    }
+    try { await pool.query("SELECT 1"); databaseConnected = true; }
+    catch { databaseReady = false; }
   }
-
   res.json({
     deploymentVersion: DEPLOYMENT_VERSION,
     teleproto: typeof TelegramClient === "function",
     stringSessions: typeof StringSession === "function",
-    credentialsConfigured: Boolean(process.env.TG_API_ID && process.env.TG_API_HASH),
+    credentialsConfigured: credentialsValid(),
     databaseConfigured: Boolean(pool),
     databaseConnected,
     databaseReady,
     encryptionKeyConfigured: encryptionKeyIsValid(),
     accessKeyConfigured: accessKeyIsValid(),
-    loginEnabled: false
+    loginEnabled: Boolean(pool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid())
   });
+});
+
+// All account operations require the private bearer key.
+app.use("/api", requireAccess);
+
+app.get("/api/login/status", (_req, res) => {
+  res.json({ status: loginStatus, authenticated: loginStatus === "logged_in" });
+});
+
+app.post("/api/login/start", async (req, res) => {
+  if (!pool || !databaseReady || !encryptionKeyIsValid() || !credentialsValid()) {
+    return res.status(503).json({ error: "Login prerequisites are not ready." });
+  }
+  if (telegramClient && loginStatus === "logged_in") return res.status(409).json({ error: "A Telegram account is already connected." });
+  if (pending) return res.status(409).json({ error: "A login attempt is already in progress." });
+  if (Date.now() - lastLoginAttempt < 30000) return res.status(429).json({ error: "Please wait before trying again." });
+  const phoneNumber = String(req.body.phoneNumber || "").trim();
+  if (!/^\+[1-9]\d{6,14}$/.test(phoneNumber)) return res.status(400).json({ error: "Enter a valid international phone number, including + and country code." });
+  lastLoginAttempt = Date.now();
+
+  const client = new TelegramClient(new StringSession(""), Number(process.env.TG_API_ID), process.env.TG_API_HASH, {});
+  pending = { client, phoneNumber, codeWaiter: null, passwordWaiter: null, status: "starting" };
+  loginStatus = "starting";
+  const current = pending;
+
+  res.json({ status: "starting", message: "Login started. Check Telegram for your login code." });
+
+  (async () => {
+    try {
+      await client.start({
+        phoneNumber,
+        phoneCode: async () => {
+          if (pending !== current) throw new Error("AUTH_USER_CANCEL");
+          current.status = "waiting_code";
+          loginStatus = "waiting_code";
+          current.codeWaiter = createWaiter();
+          return current.codeWaiter.promise;
+        },
+        password: async () => {
+          if (pending !== current) throw new Error("AUTH_USER_CANCEL");
+          current.status = "waiting_password";
+          loginStatus = "waiting_password";
+          current.passwordWaiter = createWaiter();
+          return current.passwordWaiter.promise;
+        },
+        onError: async (err) => {
+          current.lastError = String(err && (err.errorMessage || err.message) || "Telegram login failed").slice(0, 120);
+          return false;
+        }
+      });
+      if (pending !== current) return;
+      await saveSession(client);
+      telegramClient = client;
+      pending = null;
+      loginStatus = "logged_in";
+      console.log("Telegram login completed and encrypted session saved");
+    } catch (err) {
+      if (pending === current) {
+        pending = null;
+        loginStatus = "login_failed";
+        console.error("Telegram login failed:", String(err && (err.errorMessage || err.message) || "unknown error").slice(0, 160));
+      }
+      await client.disconnect().catch(() => {});
+    }
+  })();
+});
+
+app.post("/api/login/code", (req, res) => {
+  if (!pending || loginStatus !== "waiting_code" || !pending.codeWaiter) return res.status(409).json({ error: "The backend is not waiting for a login code." });
+  const code = String(req.body.code || "").trim();
+  if (!/^\d{4,8}$/.test(code)) return res.status(400).json({ error: "Enter the numeric code from Telegram." });
+  const waiter = pending.codeWaiter;
+  pending.codeWaiter = null;
+  loginStatus = "processing";
+  waiter.resolve(code);
+  res.json({ status: "processing", message: "Code submitted securely." });
+});
+
+app.post("/api/login/password", (req, res) => {
+  if (!pending || loginStatus !== "waiting_password" || !pending.passwordWaiter) return res.status(409).json({ error: "The backend is not waiting for a two-step verification password." });
+  const password = String(req.body.password || "");
+  if (!password || password.length > 256) return res.status(400).json({ error: "Enter your Telegram two-step verification password." });
+  const waiter = pending.passwordWaiter;
+  pending.passwordWaiter = null;
+  loginStatus = "processing";
+  waiter.resolve(password);
+  res.json({ status: "processing", message: "Password submitted securely." });
+});
+
+app.post("/api/logout", async (_req, res) => {
+  clearPending(new Error("AUTH_USER_CANCEL"));
+  if (telegramClient) await telegramClient.logOut().catch(() => {});
+  telegramClient = null;
+  await pool.query("DELETE FROM telegram_sessions WHERE id = 1");
+  loginStatus = "logged_out";
+  res.json({ status: "logged_out" });
 });
 
 app.listen(PORT, "0.0.0.0", async () => {
   console.log(`Mini Telegram Backend listening on port ${PORT}`);
   try {
     await initializeDatabase();
-    if (pool) console.log("PostgreSQL is ready");
+    if (pool) {
+      console.log("PostgreSQL is ready");
+      await restoreSession().catch((err) => {
+        loginStatus = "session_restore_failed";
+        console.error("Telegram session restore failed:", String(err && err.message || "unknown error").slice(0, 120));
+      });
+    }
   } catch {
     databaseReady = false;
     console.error("PostgreSQL initialization failed; check database availability and deployment environment.");
   }
 });
-
 process.on("SIGTERM", async () => {
+  clearPending(new Error("Server shutting down"));
+  if (telegramClient) await telegramClient.disconnect().catch(() => {});
   if (pool) await pool.end().catch(() => {});
   process.exit(0);
 });
