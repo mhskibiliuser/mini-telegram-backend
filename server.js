@@ -63,6 +63,7 @@ function requireAccess(req, res, next) {
 
 let databaseReady = false;
 let telegramClient = null;
+const dialogCache = new Map();
 let pending = null;
 let loginStatus = "logged_out";
 let lastLoginAttempt = 0;
@@ -237,6 +238,87 @@ app.post("/api/logout", async (_req, res) => {
   await pool.query("DELETE FROM telegram_sessions WHERE id = 1");
   loginStatus = "logged_out";
   res.json({ status: "logged_out" });
+});
+
+
+// Chat API: only text metadata/messages are returned; media is never downloaded.
+function displayName(entity) {
+  return [entity.firstName, entity.lastName].filter(Boolean).join(" ") || entity.title || entity.username || "Telegram chat";
+}
+function classify(entity) {
+  const cls = entity.className || "";
+  if (cls === "Channel") return "channels";
+  if (cls === "Chat" || cls === "ChatForbidden") return "groups";
+  return "personal";
+}
+function requireTelegram(res) {
+  if (!telegramClient || loginStatus !== "logged_in") {
+    res.status(409).json({ error: "Telegram is not connected." });
+    return false;
+  }
+  return true;
+}
+app.get("/api/dialogs", async (_req, res) => {
+  if (!requireTelegram(res)) return;
+  try {
+    const dialogs = await telegramClient.getDialogs({ limit: 200 });
+    dialogCache.clear();
+    const items = Array.from(dialogs || []).map((d) => {
+      const entity = d.entity || d;
+      const id = String(entity.id);
+      dialogCache.set(id, entity);
+      return {
+        id, title: displayName(entity), username: entity.username || "",
+        kind: classify(entity), preview: d.message?.message || (d.message?.media ? "Attachment" : "No messages yet"),
+        date: d.date || d.message?.date || 0, unread: d.unreadCount || 0
+      };
+    });
+    res.json({ items });
+  } catch (err) {
+    res.status(502).json({ error: "Could not load Telegram chats." });
+  }
+});
+app.get("/api/contacts", async (_req, res) => {
+  if (!requireTelegram(res)) return;
+  try {
+    const contacts = await telegramClient.getContacts();
+    const items = Array.from(contacts || []).map((entity) => {
+      const id = String(entity.id);
+      dialogCache.set(id, entity);
+      return { id, title: displayName(entity), username: entity.username || "", kind: "personal" };
+    });
+    res.json({ items });
+  } catch {
+    res.status(502).json({ error: "Could not load Telegram contacts." });
+  }
+});
+app.get("/api/messages", async (req, res) => {
+  if (!requireTelegram(res)) return;
+  const entity = dialogCache.get(String(req.query.peer || ""));
+  if (!entity) return res.status(404).json({ error: "Chat not found. Refresh your chat list." });
+  try {
+    const messages = await telegramClient.getMessages(entity, { limit: 60 });
+    const items = Array.from(messages || []).reverse().map((m) => ({
+      id: m.id, text: m.message || (m.media ? "Attachment" : m.action ? "Service message" : ""),
+      date: m.date || 0, out: Boolean(m.out)
+    })).filter((m) => m.text);
+    res.json({ items });
+  } catch {
+    res.status(502).json({ error: "Could not load messages." });
+  }
+});
+app.post("/api/send", async (req, res) => {
+  if (!requireTelegram(res)) return;
+  const entity = dialogCache.get(String(req.body.peer || ""));
+  const message = String(req.body.message || "").trim();
+  if (!entity) return res.status(404).json({ error: "Chat not found. Refresh your chat list." });
+  if (!message || message.length > 4096) return res.status(400).json({ error: "Message must be between 1 and 4096 characters." });
+  try {
+    await telegramClient.sendMessage(entity, { message });
+    res.json({ sent: true });
+  } catch {
+    res.status(502).json({ error: "Telegram could not send that message." });
+  }
 });
 
 app.listen(PORT, "0.0.0.0", async () => {
