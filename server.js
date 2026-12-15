@@ -7,6 +7,7 @@ const { StringSession } = require("teleproto/sessions");
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
+const DEPLOYMENT_VERSION = "2026-12-15-diagnostic-refresh-1";
 
 app.disable("x-powered-by");
 app.use(cors({
@@ -51,13 +52,14 @@ async function initializeDatabase() {
 app.get("/", (_req, res) => {
   res.json({
     service: "Mini Telegram Backend",
+    deploymentVersion: DEPLOYMENT_VERSION,
     status: "online",
     message: "Backend is running. Login setup is being prepared."
   });
 });
 
 app.get("/health", (_req, res) => {
-  res.json({ status: "ok", databaseReady });
+  res.json({ status: "ok", deploymentVersion: DEPLOYMENT_VERSION, databaseReady });
 });
 
 // Reports configuration status only. Never returns credentials or session data.
@@ -73,6 +75,7 @@ app.get("/api/telegram-check", async (_req, res) => {
   }
 
   res.json({
+    deploymentVersion: DEPLOYMENT_VERSION,
     teleproto: typeof TelegramClient === "function",
     stringSessions: typeof StringSession === "function",
     credentialsConfigured: Boolean(process.env.TG_API_ID && process.env.TG_API_HASH),
