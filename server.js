@@ -66,6 +66,7 @@ let telegramClient = null;
 const dialogCache = new Map();
 let pending = null;
 let loginStatus = "logged_out";
+let telegramRestoreComplete = false;
 let lastLoginAttempt = 0;
 
 async function initializeDatabase() {
@@ -148,7 +149,8 @@ app.get("/api/telegram-check", async (_req, res) => {
 app.use("/api", requireAccess);
 
 app.get("/api/login/status", (_req, res) => {
-  res.json({ status: loginStatus, authenticated: loginStatus === "logged_in" });
+  const status = telegramRestoreComplete ? loginStatus : "restoring";
+  res.json({ status, authenticated: status === "logged_in", restoreComplete: telegramRestoreComplete });
 });
 
 app.post("/api/login/start", async (req, res) => {
@@ -252,6 +254,10 @@ function classify(entity) {
   return "personal";
 }
 function requireTelegram(res) {
+  if (!telegramRestoreComplete) {
+    res.status(503).json({ error: "Telegram session is still restoring. Wait a few seconds and retry." });
+    return false;
+  }
   if (!telegramClient || loginStatus !== "logged_in") {
     res.status(409).json({ error: "Telegram is not connected." });
     return false;
@@ -387,6 +393,9 @@ app.listen(PORT, "0.0.0.0", async () => {
   } catch {
     databaseReady = false;
     console.error("PostgreSQL initialization failed; check database availability and deployment environment.");
+  } finally {
+    telegramRestoreComplete = true;
+    console.log("Telegram restore check complete:", loginStatus);
   }
 });
 process.on("SIGTERM", async () => {
