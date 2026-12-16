@@ -298,15 +298,67 @@ app.get("/api/messages", async (req, res) => {
   if (!entity) return res.status(404).json({ error: "Chat not found. Refresh your chat list." });
   try {
     const messages = await telegramClient.getMessages(entity, { limit: 60 });
-    const items = Array.from(messages || []).reverse().map((m) => ({
-      id: m.id, text: m.message || (m.media ? "Attachment" : m.action ? "Service message" : ""),
-      date: m.date || 0, out: Boolean(m.out)
-    })).filter((m) => m.text);
+    const items = Array.from(messages || []).reverse().map((m) => {
+      const doc = m.media && m.media.document;
+      const photo = m.media && m.media.photo;
+      const attrs = doc && Array.isArray(doc.attributes) ? doc.attributes : [];
+      const videoAttr = attrs.find((a) => a.className === "DocumentAttributeVideo");
+      const mimeType = doc && doc.mimeType ? String(doc.mimeType) : "";
+      let media = null;
+      if (photo) media = { type: "image", mimeType: "image/jpeg", size: Number(photo.sizes?.at?.(-1)?.size || 0) };
+      else if (doc && (mimeType.startsWith("image/") || mimeType.startsWith("video/") || videoAttr)) {
+        media = {
+          type: mimeType.startsWith("video/") || videoAttr ? "video" : "image",
+          mimeType: mimeType || (videoAttr ? "video/mp4" : "application/octet-stream"),
+          size: Number(doc.size || 0),
+          fileName: attrs.find((a) => a.fileName)?.fileName || ""
+        };
+      }
+      return {
+        id: m.id,
+        text: m.message || (media ? "" : m.media ? "Unsupported attachment" : m.action ? "Service message" : ""),
+        date: m.date || 0, out: Boolean(m.out), media
+      };
+    }).filter((m) => m.text || m.media);
     res.json({ items });
   } catch {
     res.status(502).json({ error: "Could not load messages." });
   }
 });
+app.get("/api/media", async (req, res) => {
+  if (!requireTelegram(res)) return;
+  const entity = dialogCache.get(String(req.query.peer || ""));
+  const messageId = Number(req.query.message);
+  if (!entity || !Number.isSafeInteger(messageId) || messageId <= 0) {
+    return res.status(400).json({ error: "A valid chat and message are required." });
+  }
+  try {
+    const found = await telegramClient.getMessages(entity, { ids: messageId });
+    const message = Array.from(found || []).find((m) => Number(m.id) === messageId);
+    if (!message || !message.media) return res.status(404).json({ error: "Media not found." });
+    const bytes = await telegramClient.downloadMedia(message, {});
+    if (!bytes || !Buffer.isBuffer(bytes) || bytes.length === 0) {
+      return res.status(502).json({ error: "Telegram returned an empty media file." });
+    }
+    const doc = message.media.document;
+    const mime = doc && doc.mimeType ? String(doc.mimeType) : "image/jpeg";
+    const safeMime = /^(image\\/(jpeg|png|gif|webp)|video\\/(mp4|webm|quicktime))$/i.test(mime) ? mime : "application/octet-stream";
+    const attr = doc && Array.isArray(doc.attributes) ? doc.attributes.find((a) => a.fileName) : null;
+    const name = String(attr && attr.fileName || (safeMime.startsWith("video/") ? "telegram-video.mp4" : "telegram-image.jpg")).replace(/[\\r\\n"\\\\]/g, "_");
+    res.set({
+      "Content-Type": safeMime,
+      "Content-Length": String(bytes.length),
+      "Content-Disposition": 'inline; filename="' + name + '"',
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff"
+    });
+    res.send(bytes);
+  } catch (err) {
+    console.error("Telegram media download failed:", String(err && err.message || "unknown error").slice(0, 160));
+    res.status(502).json({ error: "Could not download this Telegram media." });
+  }
+});
+
 app.post("/api/send", async (req, res) => {
   if (!requireTelegram(res)) return;
   const entity = dialogCache.get(String(req.body.peer || ""));
