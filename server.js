@@ -264,6 +264,26 @@ function requireTelegram(res) {
   }
   return true;
 }
+
+async function resolveDialog(peer) {
+  const key = String(peer || "");
+  if (!key) return null;
+  const cached = dialogCache.get(key);
+  if (cached) return cached;
+
+  // Rebuild the in-memory entity cache if this request reaches a fresh
+  // backend instance or the cache was cleared by a concurrent dialog refresh.
+  const dialogs = await telegramClient.getDialogs({ limit: 200 });
+  for (const dialog of Array.from(dialogs || [])) {
+    const entity = dialog.entity || dialog;
+    if (entity && entity.id !== undefined) {
+      const id = String(entity.id);
+      dialogCache.set(id, entity);
+      if (id === key) return entity;
+    }
+  }
+  return null;
+}
 app.get("/api/dialogs", async (_req, res) => {
   if (!requireTelegram(res)) return;
   try {
@@ -300,8 +320,10 @@ app.get("/api/contacts", async (_req, res) => {
 });
 app.get("/api/messages", async (req, res) => {
   if (!requireTelegram(res)) return;
-  const entity = dialogCache.get(String(req.query.peer || ""));
-  if (!entity) return res.status(404).json({ error: "Chat not found. Refresh your chat list." });
+  let entity;
+  try { entity = await resolveDialog(req.query.peer); }
+  catch { return res.status(502).json({ error: "Could not resolve this Telegram chat." }); }
+  if (!entity) return res.status(404).json({ error: "Chat not found in the latest Telegram dialog list. Refresh your chat list." });
   try {
     const messages = await telegramClient.getMessages(entity, { limit: 60 });
     const items = Array.from(messages || []).reverse().map((m) => {
@@ -333,7 +355,9 @@ app.get("/api/messages", async (req, res) => {
 });
 app.get("/api/media", async (req, res) => {
   if (!requireTelegram(res)) return;
-  const entity = dialogCache.get(String(req.query.peer || ""));
+  let entity;
+  try { entity = await resolveDialog(req.query.peer); }
+  catch { return res.status(502).json({ error: "Could not resolve this Telegram chat." }); }
   const messageId = Number(req.query.message);
   if (!entity || !Number.isSafeInteger(messageId) || messageId <= 0) {
     return res.status(400).json({ error: "A valid chat and message are required." });
@@ -367,9 +391,11 @@ app.get("/api/media", async (req, res) => {
 
 app.post("/api/send", async (req, res) => {
   if (!requireTelegram(res)) return;
-  const entity = dialogCache.get(String(req.body.peer || ""));
+  let entity;
+  try { entity = await resolveDialog(req.body.peer); }
+  catch { return res.status(502).json({ error: "Could not resolve this Telegram chat." }); }
   const message = String(req.body.message || "").trim();
-  if (!entity) return res.status(404).json({ error: "Chat not found. Refresh your chat list." });
+  if (!entity) return res.status(404).json({ error: "Chat not found in the latest Telegram dialog list. Refresh your chat list." });
   if (!message || message.length > 4096) return res.status(400).json({ error: "Message must be between 1 and 4096 characters." });
   try {
     await telegramClient.sendMessage(entity, { message });
