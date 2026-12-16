@@ -342,7 +342,7 @@ app.get("/api/media", async (req, res) => {
     }
     const doc = message.media.document;
     const mime = doc && doc.mimeType ? String(doc.mimeType) : "image/jpeg";
-    const safeMime = /^(image\\/(jpeg|png|gif|webp)|video\\/(mp4|webm|quicktime))$/i.test(mime) ? mime : "application/octet-stream";
+    const safeMime = ["image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm", "video/quicktime"].includes(mime.toLowerCase()) ? mime : "application/octet-stream";
     const attr = doc && Array.isArray(doc.attributes) ? doc.attributes.find((a) => a.fileName) : null;
     const name = String(attr && attr.fileName || (safeMime.startsWith("video/") ? "telegram-video.mp4" : "telegram-image.jpg")).replace(/[\\r\\n"\\\\]/g, "_");
     res.set({
