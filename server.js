@@ -377,8 +377,8 @@ app.get("/api/media", async (req, res) => {
     const fallbackName = safeMime.startsWith("video/") ? "telegram-video.mp4" : "telegram-image.jpg";
     const name = (String(attr && attr.fileName || fallbackName)
       .normalize("NFKD")
-      .replace(/[^\\x20-\\x7E]/g, "_")
-      .replace(/[\\r\\n"\\\\;/:*?<>|]/g, "_")
+      .replace(/[^\x20-\x7E]/g, "_")
+      .replace(/[\r\n"\\;/:*?<>|]/g, "_")
       .slice(0, 120) || fallbackName);
     res.set({
       "Content-Type": safeMime,
