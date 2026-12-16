@@ -8,7 +8,7 @@ const { StringSession } = require("teleproto/sessions");
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-15-login-v1";
+const DEPLOYMENT_VERSION = "2026-12-16-db-readiness-v2";
 
 app.disable("x-powered-by");
 app.use(cors({
@@ -128,8 +128,15 @@ app.get("/health", (_req, res) => res.json({ status: "ok", deploymentVersion: DE
 app.get("/api/telegram-check", async (_req, res) => {
   let databaseConnected = false;
   if (pool) {
-    try { await pool.query("SELECT 1"); databaseConnected = true; }
-    catch { databaseReady = false; }
+    try {
+      // Re-run the idempotent schema check so a transient startup/health-check
+      // failure does not leave databaseReady stuck false until the next restart.
+      await initializeDatabase();
+      await pool.query("SELECT 1");
+      databaseConnected = true;
+    } catch {
+      databaseReady = false;
+    }
   }
   res.json({
     deploymentVersion: DEPLOYMENT_VERSION,
