@@ -8,7 +8,7 @@ const { StringSession } = require("teleproto/sessions");
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v3";
+const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v4";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
@@ -121,6 +121,9 @@ async function saveSession(client) {
 async function restoreSession() {
   if (!pool || !databaseReady || !encryptionKeyIsValid() || !credentialsValid()) return;
   if (telegramClient && loginStatus === "logged_in") return;
+  // Telegram has explicitly invalidated this authorization key. Do not keep
+  // reconnecting it on every health check; wait for an explicit reset + login.
+  if (loginStatus === "session_restore_failed") return;
   if (sessionRestorePromise) return sessionRestorePromise;
 
   sessionRestorePromise = (async () => {
@@ -331,6 +334,21 @@ app.post("/api/login/password", (req, res) => {
   loginStatus = "processing";
   waiter.resolve(password);
   res.json({ status: "processing", message: "Password submitted securely." });
+});
+
+app.post("/api/login/reset-session", async (_req, res) => {
+  if (pending) return res.status(409).json({ error: "A Telegram login attempt is in progress. Cancel it before resetting the saved session." });
+  // This removes only the backend's encrypted Telegram authorization record.
+  // It does not delete chats, messages, contacts, or anything on the user's phone.
+  if (telegramClient) {
+    await telegramClient.disconnect().catch(() => {});
+    telegramClient = null;
+  }
+  await pool.query("DELETE FROM telegram_sessions WHERE id = 1");
+  dialogCache.clear();
+  loginStatus = "logged_out";
+  telegramRestoreComplete = true;
+  res.json({ status: "logged_out", sessionCleared: true });
 });
 
 app.post("/api/logout", async (_req, res) => {
