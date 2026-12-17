@@ -139,6 +139,7 @@ async function acquireTelegramLock() {
         const loginClient = pending && pending.client;
         clearPending(new Error("Telegram ownership lock was lost."));
         if (loginClient) loginClient.disconnect().catch(() => {});
+        try { client.release(true); } catch {}
       });
       return true;
     } catch (err) {
@@ -231,13 +232,18 @@ async function restoreSession() {
         console.log("Telegram session restored");
         client = null; // Ownership transferred to telegramClient.
       } else {
+        // A false authorization check also means this saved session cannot
+        // be used again. Clear it so the next start does not repeat the check.
+        await pool.query("DELETE FROM telegram_sessions WHERE id = 1");
+        dialogCache.clear();
         loginStatus = "logged_out";
-        console.log("Saved Telegram session is no longer authorized");
+        console.warn("Saved Telegram session is no longer authorized; its saved record was cleared. Sign in again.");
       }
     } catch (err) {
       if (isDuplicatedTelegramAuthError(err)) {
         // Telegram has invalidated this authorization key. Remove only that
         // unusable encrypted session so future boots do not retry it forever.
+        loginStatus = "session_restore_failed";
         await pool.query("DELETE FROM telegram_sessions WHERE id = 1");
         dialogCache.clear();
         loginStatus = "logged_out";
@@ -409,7 +415,10 @@ app.post("/api/login/start", async (req, res) => {
           return false;
         }
       });
-      if (pending !== current) return;
+      if (pending !== current) {
+        await client.disconnect().catch(() => {});
+        return;
+      }
       if (!telegramLockAcquired || telegramLockLost) {
         throw new Error("This backend no longer owns the Telegram session lock.");
       }
