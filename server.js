@@ -8,7 +8,7 @@ const { StringSession } = require("teleproto/sessions");
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v4";
+const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v5";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
@@ -84,6 +84,92 @@ let sessionRestorePromise = null;
 let runtimeRecoveryPromise = null;
 let lastLoginAttempt = 0;
 
+// One PostgreSQL session-level advisory lock coordinates Telegram ownership
+// across replicas, regions, and overlapping deployments sharing this database.
+const TELEGRAM_LOCK_KEY = "72184920261217";
+let telegramLockClient = null;
+let telegramLockAcquired = false;
+let telegramLockAcquirePromise = null;
+let telegramLockLost = false;
+
+function isDuplicatedTelegramAuthError(err) {
+  const details = [err && err.errorMessage, err && err.message, err && err.name]
+    .filter(Boolean).join(" ");
+  return /AUTH_KEY_DUPLICATED|AuthKeyDuplicatedError/i.test(details);
+}
+
+async function acquireTelegramLock() {
+  if (!pool || telegramLockLost) return false;
+  if (telegramLockAcquired && telegramLockClient) return true;
+  if (telegramLockAcquirePromise) return telegramLockAcquirePromise;
+
+  telegramLockAcquirePromise = (async () => {
+    const client = await pool.connect();
+    let keepClient = false;
+    try {
+      const result = await client.query(
+        "SELECT pg_try_advisory_lock($1::bigint) AS locked",
+        [TELEGRAM_LOCK_KEY]
+      );
+      if (!result.rows[0] || result.rows[0].locked !== true) {
+        client.release();
+        return false;
+      }
+
+      telegramLockClient = client;
+      telegramLockAcquired = true;
+      keepClient = true;
+      client.on("error", (err) => {
+        if (telegramLockClient !== client) return;
+        // A lost lock connection means PostgreSQL released the lock. This
+        // process must stop using Telegram and stay fenced until restarted.
+        telegramLockClient = null;
+        telegramLockAcquired = false;
+        telegramLockLost = true;
+        telegramRestoreComplete = false;
+        loginStatus = "instance_standby";
+        dialogCache.clear();
+        console.error(
+          "Telegram ownership lock connection lost; this instance is stopping its Telegram client:",
+          String(err && err.message || "connection error").slice(0, 140)
+        );
+        const activeClient = telegramClient;
+        telegramClient = null;
+        if (activeClient) activeClient.disconnect().catch(() => {});
+        const loginClient = pending && pending.client;
+        clearPending(new Error("Telegram ownership lock was lost."));
+        if (loginClient) loginClient.disconnect().catch(() => {});
+      });
+      return true;
+    } catch (err) {
+      if (!keepClient) client.release(true);
+      throw err;
+    }
+  })();
+
+  try {
+    return await telegramLockAcquirePromise;
+  } finally {
+    telegramLockAcquirePromise = null;
+  }
+}
+
+async function releaseTelegramLock() {
+  const client = telegramLockClient;
+  telegramLockClient = null;
+  telegramLockAcquired = false;
+  if (!client) return;
+  try {
+    await client.query(
+      "SELECT pg_advisory_unlock($1::bigint)",
+      [TELEGRAM_LOCK_KEY]
+    );
+    client.release();
+  } catch {
+    client.release(true);
+  }
+}
+
 async function initializeDatabase() {
   if (!pool) throw new Error("DATABASE_URL is not configured");
   if (databaseReady) return;
@@ -149,8 +235,17 @@ async function restoreSession() {
         console.log("Saved Telegram session is no longer authorized");
       }
     } catch (err) {
-      loginStatus = "session_restore_failed";
-      throw err;
+      if (isDuplicatedTelegramAuthError(err)) {
+        // Telegram has invalidated this authorization key. Remove only that
+        // unusable encrypted session so future boots do not retry it forever.
+        await pool.query("DELETE FROM telegram_sessions WHERE id = 1");
+        dialogCache.clear();
+        loginStatus = "logged_out";
+        console.warn("Telegram rejected the saved authorization as duplicated; its saved session was cleared. Sign in again.");
+      } else {
+        loginStatus = "session_restore_failed";
+        throw err;
+      }
     } finally {
       if (client) await client.disconnect().catch(() => {});
     }
@@ -169,6 +264,12 @@ async function recoverRuntime() {
     telegramRestoreComplete = false;
     await initializeDatabase();
     await pool.query("SELECT 1");
+    const ownsTelegramLock = await acquireTelegramLock();
+    if (!ownsTelegramLock) {
+      loginStatus = "instance_standby";
+      telegramRestoreComplete = false;
+      return;
+    }
     try {
       await restoreSession();
     } catch (err) {
@@ -238,7 +339,9 @@ app.get("/api/telegram-check", async (_req, res) => {
     databaseReady,
     encryptionKeyConfigured: encryptionKeyIsValid(),
     accessKeyConfigured: accessKeyIsValid(),
-    loginEnabled: Boolean(pool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid()),
+    loginEnabled: Boolean(pool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid() && telegramLockAcquired),
+    telegramLockAcquired,
+    telegramLockLost,
     restoreComplete: telegramRestoreComplete,
     telegramStatus: loginStatus,
     recoveryError
@@ -249,16 +352,25 @@ app.get("/api/telegram-check", async (_req, res) => {
 app.use("/api", requireAccess);
 
 app.get("/api/login/status", async (_req, res) => {
-  if (!telegramRestoreComplete && pool) {
+  if ((!telegramRestoreComplete || !telegramLockAcquired) && pool) {
     try { await recoverRuntime(); } catch {}
   }
-  const status = telegramRestoreComplete ? loginStatus : "restoring";
+  const status = telegramRestoreComplete && telegramLockAcquired ? loginStatus : "restoring";
   res.json({ status, authenticated: status === "logged_in", restoreComplete: telegramRestoreComplete });
 });
 
 app.post("/api/login/start", async (req, res) => {
   if (!pool || !databaseReady || !encryptionKeyIsValid() || !credentialsValid()) {
     return res.status(503).json({ error: "Login prerequisites are not ready." });
+  }
+  if (!telegramLockAcquired) {
+    try { await recoverRuntime(); } catch {}
+    if (!telegramLockAcquired) {
+      return res.status(503).json({ error: "Another backend process currently owns the Telegram session. This instance is waiting; retry shortly." });
+    }
+  }
+  if (loginStatus === "session_restore_failed") {
+    return res.status(409).json({ error: "The saved Telegram session needs to be reset before signing in again." });
   }
   if (telegramClient && loginStatus === "logged_in") return res.status(409).json({ error: "A Telegram account is already connected." });
   if (pending) return res.status(409).json({ error: "A login attempt is already in progress." });
@@ -298,6 +410,9 @@ app.post("/api/login/start", async (req, res) => {
         }
       });
       if (pending !== current) return;
+      if (!telegramLockAcquired || telegramLockLost) {
+        throw new Error("This backend no longer owns the Telegram session lock.");
+      }
       await saveSession(client);
       telegramClient = client;
       pending = null;
@@ -337,7 +452,9 @@ app.post("/api/login/password", (req, res) => {
 });
 
 app.post("/api/login/reset-session", async (_req, res) => {
+  if (!telegramLockAcquired) return res.status(503).json({ error: "This backend does not currently own the Telegram session lock. Retry shortly." });
   if (pending) return res.status(409).json({ error: "A Telegram login attempt is in progress. Cancel it before resetting the saved session." });
+  if (sessionRestorePromise) await sessionRestorePromise.catch(() => {});
   // This removes only the backend's encrypted Telegram authorization record.
   // It does not delete chats, messages, contacts, or anything on the user's phone.
   if (telegramClient) {
@@ -352,7 +469,10 @@ app.post("/api/login/reset-session", async (_req, res) => {
 });
 
 app.post("/api/logout", async (_req, res) => {
+  if (!telegramLockAcquired) return res.status(503).json({ error: "This backend does not currently own the Telegram session lock." });
+  const loginClient = pending && pending.client;
   clearPending(new Error("AUTH_USER_CANCEL"));
+  if (loginClient) await loginClient.disconnect().catch(() => {});
   if (telegramClient) await telegramClient.logOut().catch(() => {});
   telegramClient = null;
   await pool.query("DELETE FROM telegram_sessions WHERE id = 1");
@@ -372,6 +492,10 @@ function classify(entity) {
   return "personal";
 }
 function requireTelegram(res) {
+  if (!telegramLockAcquired) {
+    res.status(503).json({ error: "This backend instance does not currently own the Telegram session lock." });
+    return false;
+  }
   if (!telegramRestoreComplete) {
     res.status(503).json({ error: "Telegram session is still restoring. Wait a few seconds and retry." });
     return false;
@@ -547,8 +671,12 @@ app.listen(PORT, "0.0.0.0", async () => {
   console.log("Telegram restore check complete:", telegramRestoreComplete ? loginStatus : "restoring");
 });
 process.on("SIGTERM", async () => {
+  const loginClient = pending && pending.client;
   clearPending(new Error("Server shutting down"));
+  if (loginClient) await loginClient.disconnect().catch(() => {});
   if (telegramClient) await telegramClient.disconnect().catch(() => {});
+  telegramClient = null;
+  await releaseTelegramLock();
   if (pool) await pool.end().catch(() => {});
   process.exit(0);
 });
