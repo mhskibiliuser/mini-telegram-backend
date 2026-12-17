@@ -8,7 +8,7 @@ const { StringSession } = require("teleproto/sessions");
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-16-db-readiness-v2";
+const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v3";
 
 app.disable("x-powered-by");
 app.use(cors({
@@ -67,18 +67,36 @@ const dialogCache = new Map();
 let pending = null;
 let loginStatus = "logged_out";
 let telegramRestoreComplete = false;
+let databaseInitPromise = null;
+let sessionRestorePromise = null;
+let runtimeRecoveryPromise = null;
 let lastLoginAttempt = 0;
 
 async function initializeDatabase() {
-  if (!pool) return;
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS telegram_sessions (
-      id SMALLINT PRIMARY KEY CHECK (id = 1),
-      encrypted_session TEXT NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
-  databaseReady = true;
+  if (!pool) throw new Error("DATABASE_URL is not configured");
+  if (databaseReady) return;
+  if (databaseInitPromise) return databaseInitPromise;
+
+  databaseInitPromise = (async () => {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS telegram_sessions (
+        id SMALLINT PRIMARY KEY CHECK (id = 1),
+        encrypted_session TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await pool.query("SELECT 1");
+    databaseReady = true;
+  })();
+
+  try {
+    await databaseInitPromise;
+  } catch (err) {
+    databaseReady = false;
+    throw err;
+  } finally {
+    databaseInitPromise = null;
+  }
 }
 async function saveSession(client) {
   const session = client.session.save();
@@ -90,18 +108,64 @@ async function saveSession(client) {
 }
 async function restoreSession() {
   if (!pool || !databaseReady || !encryptionKeyIsValid() || !credentialsValid()) return;
-  const result = await pool.query("SELECT encrypted_session FROM telegram_sessions WHERE id = 1");
-  if (!result.rowCount) return;
-  const session = decryptSession(result.rows[0].encrypted_session);
-  const client = new TelegramClient(new StringSession(session), Number(process.env.TG_API_ID), process.env.TG_API_HASH, {});
-  await client.connect();
-  if (await client.checkAuthorization()) {
-    telegramClient = client;
-    loginStatus = "logged_in";
-    console.log("Telegram session restored");
-  } else {
-    await client.disconnect().catch(() => {});
-    loginStatus = "logged_out";
+  if (telegramClient && loginStatus === "logged_in") return;
+  if (sessionRestorePromise) return sessionRestorePromise;
+
+  sessionRestorePromise = (async () => {
+    let client = null;
+    try {
+      const result = await pool.query("SELECT encrypted_session FROM telegram_sessions WHERE id = 1");
+      if (!result.rowCount) {
+        loginStatus = "logged_out";
+        return;
+      }
+
+      const session = decryptSession(result.rows[0].encrypted_session);
+      client = new TelegramClient(new StringSession(session), Number(process.env.TG_API_ID), process.env.TG_API_HASH, {});
+      await client.connect();
+
+      if (await client.checkAuthorization()) {
+        telegramClient = client;
+        loginStatus = "logged_in";
+        console.log("Telegram session restored");
+        client = null; // Ownership transferred to telegramClient.
+      } else {
+        loginStatus = "logged_out";
+        console.log("Saved Telegram session is no longer authorized");
+      }
+    } catch (err) {
+      loginStatus = "session_restore_failed";
+      throw err;
+    } finally {
+      if (client) await client.disconnect().catch(() => {});
+    }
+  })();
+
+  try {
+    await sessionRestorePromise;
+  } finally {
+    sessionRestorePromise = null;
+  }
+}
+
+async function recoverRuntime() {
+  if (runtimeRecoveryPromise) return runtimeRecoveryPromise;
+  runtimeRecoveryPromise = (async () => {
+    telegramRestoreComplete = false;
+    await initializeDatabase();
+    await pool.query("SELECT 1");
+    await restoreSession();
+    telegramRestoreComplete = true;
+  })();
+
+  try {
+    await runtimeRecoveryPromise;
+  } catch (err) {
+    databaseReady = false;
+    telegramRestoreComplete = false;
+    throw err;
+  } finally {
+    runtimeRecoveryPromise = null;
   }
 }
 function createWaiter() {
@@ -127,15 +191,20 @@ app.get("/health", (_req, res) => res.json({ status: "ok", deploymentVersion: DE
 
 app.get("/api/telegram-check", async (_req, res) => {
   let databaseConnected = false;
+  let recoveryError = null;
   if (pool) {
     try {
-      // Re-run the idempotent schema check so a transient startup/health-check
-      // failure does not leave databaseReady stuck false until the next restart.
-      await initializeDatabase();
-      await pool.query("SELECT 1");
+      // Recover both PostgreSQL readiness and Telegram session restoration.
+      // A successful database probe alone is not enough to reconnect the account.
+      await recoverRuntime();
       databaseConnected = true;
-    } catch {
+    } catch (err) {
       databaseReady = false;
+      recoveryError = String(err && err.message || "Runtime recovery failed").slice(0, 120);
+      try {
+        await pool.query("SELECT 1");
+        databaseConnected = true;
+      } catch {}
     }
   }
   res.json({
@@ -148,14 +217,20 @@ app.get("/api/telegram-check", async (_req, res) => {
     databaseReady,
     encryptionKeyConfigured: encryptionKeyIsValid(),
     accessKeyConfigured: accessKeyIsValid(),
-    loginEnabled: Boolean(pool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid())
+    loginEnabled: Boolean(pool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid()),
+    restoreComplete: telegramRestoreComplete,
+    telegramStatus: loginStatus,
+    recoveryError
   });
 });
 
 // All account operations require the private bearer key.
 app.use("/api", requireAccess);
 
-app.get("/api/login/status", (_req, res) => {
+app.get("/api/login/status", async (_req, res) => {
+  if (!telegramRestoreComplete && pool) {
+    try { await recoverRuntime(); } catch {}
+  }
   const status = telegramRestoreComplete ? loginStatus : "restoring";
   res.json({ status, authenticated: status === "logged_in", restoreComplete: telegramRestoreComplete });
 });
@@ -419,22 +494,21 @@ app.post("/api/send", async (req, res) => {
 
 app.listen(PORT, "0.0.0.0", async () => {
   console.log(`Mini Telegram Backend listening on port ${PORT}`);
-  try {
-    await initializeDatabase();
-    if (pool) {
-      console.log("PostgreSQL is ready");
-      await restoreSession().catch((err) => {
-        loginStatus = "session_restore_failed";
-        console.error("Telegram session restore failed:", String(err && err.message || "unknown error").slice(0, 120));
-      });
-    }
-  } catch {
-    databaseReady = false;
-    console.error("PostgreSQL initialization failed; check database availability and deployment environment.");
-  } finally {
+  if (!pool) {
+    console.error("DATABASE_URL is not configured; Telegram login is disabled.");
     telegramRestoreComplete = true;
-    console.log("Telegram restore check complete:", loginStatus);
+    return;
   }
+
+  try {
+    await recoverRuntime();
+    console.log("PostgreSQL is ready");
+  } catch (err) {
+    console.error("Backend startup recovery failed:", String(err && err.message || "unknown error").slice(0, 160));
+    // Leave restoreComplete false. The diagnostic and login-status endpoints
+    // can retry initialization and session restoration after PostgreSQL recovers.
+  }
+  console.log("Telegram restore check complete:", telegramRestoreComplete ? loginStatus : "restoring");
 });
 process.on("SIGTERM", async () => {
   clearPending(new Error("Server shutting down"));
