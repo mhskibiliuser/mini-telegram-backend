@@ -154,7 +154,13 @@ async function recoverRuntime() {
     telegramRestoreComplete = false;
     await initializeDatabase();
     await pool.query("SELECT 1");
-    await restoreSession();
+    try {
+      await restoreSession();
+    } catch (err) {
+      // PostgreSQL can be healthy even when Telegram rejects a saved session.
+      // Keep databaseReady true and expose the Telegram-specific failure.
+      console.error("Telegram session recovery failed:", String(err && err.message || "unknown error").slice(0, 120));
+    }
     telegramRestoreComplete = true;
   })();
 
