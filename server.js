@@ -7,13 +7,15 @@ const { StringSession } = require("teleproto/sessions");
 
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
+const INSTANCE_ID = crypto.randomUUID();
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v7";
+const DEPLOYMENT_VERSION = "2026-12-17-media-export-v8";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
   FRONTEND_ORIGIN,
-  "https://mini-telegram.hatchable.site"
+  "https://mini-telegram.hatchable.site",
+  "https://mini-telegram-media.hatchable.site"
 ].map((value) => {
   try { return new URL(value).origin; } catch { return ""; }
 }).filter(Boolean));
@@ -297,7 +299,7 @@ async function recoverRuntime() {
       console.warn("Telegram ownership lock is held by another backend instance; this instance is in standby.");
       return;
     }
-    console.log("Telegram ownership lock acquired by backend instance:", String(process.env.HOSTNAME || process.pid));
+    console.log("Telegram ownership lock acquired by backend instance:", INSTANCE_ID);
     try {
       await restoreSession();
     } catch (err) {
@@ -366,6 +368,7 @@ app.get("/api/telegram-check", async (_req, res) => {
     databaseConnected,
     databaseReady,
     lockDatabaseUnpooledConfigured: Boolean(process.env.DATABASE_URL_UNPOOLED),
+    instanceId: INSTANCE_ID,
     encryptionKeyConfigured: encryptionKeyIsValid(),
     accessKeyConfigured: accessKeyIsValid(),
     loginEnabled: Boolean(pool && lockPool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid() && telegramLockAcquired),
@@ -525,7 +528,8 @@ function classify(entity) {
 }
 function requireTelegram(res) {
   if (!telegramLockAcquired) {
-    res.status(503).json({ error: "This backend instance does not currently own the Telegram session lock." });
+    res.set("Retry-After", "2");
+    res.status(503).json({ error: "This backend instance does not currently own the Telegram session lock. Retry shortly." });
     return false;
   }
   if (!telegramRestoreComplete) {
@@ -627,6 +631,76 @@ app.get("/api/messages", async (req, res) => {
     res.status(502).json({ error: "Could not load messages." });
   }
 });
+app.get("/api/media/catalog", async (req, res) => {
+  if (!requireTelegram(res)) return;
+  const peer = String(req.query.peer || "");
+  const requestedLimit = Number(req.query.limit || 1000);
+  const limit = Number.isFinite(requestedLimit) ? Math.min(5000, Math.max(1, Math.floor(requestedLimit))) : 1000;
+  const from = req.query.from === undefined ? null : Number(req.query.from);
+  const to = req.query.to === undefined ? null : Number(req.query.to);
+  if (!peer) return res.status(400).json({ error: "A chat is required." });
+  if ((from !== null && !Number.isFinite(from)) || (to !== null && !Number.isFinite(to))) {
+    return res.status(400).json({ error: "Date filters must be Unix timestamps in seconds." });
+  }
+  if (from !== null && to !== null && from > to) {
+    return res.status(400).json({ error: "The start date must be before the end date." });
+  }
+
+  let entity;
+  try { entity = await resolveDialog(peer); }
+  catch { return res.status(502).json({ error: "Could not resolve this Telegram chat." }); }
+  if (!entity) return res.status(404).json({ error: "Chat not found. Refresh your chat list." });
+
+  try {
+    const items = [];
+    let scanned = 0;
+    for await (const message of telegramClient.iterMessages(entity, { limit })) {
+      scanned += 1;
+      const date = Number(message.date || 0);
+      if (from !== null && date < from) continue;
+      if (to !== null && date > to) continue;
+      if (!message.media) continue;
+
+      const document = message.media.document;
+      const photo = message.media.photo;
+      const attributes = document && Array.isArray(document.attributes) ? document.attributes : [];
+      const videoAttribute = attributes.find((attribute) => attribute.className === "DocumentAttributeVideo");
+      const mimeType = document && document.mimeType ? String(document.mimeType).toLowerCase() : "";
+      let type = null;
+      let size = 0;
+      let fileName = "";
+
+      if (photo) {
+        type = "image";
+        const sizes = Array.isArray(photo.sizes) ? photo.sizes : [];
+        size = Number(sizes.at(-1)?.size || 0);
+        fileName = "photo-" + String(message.id) + ".jpg";
+      } else if (document && (mimeType.startsWith("image/") || mimeType.startsWith("video/") || videoAttribute)) {
+        type = mimeType.startsWith("video/") || videoAttribute ? "video" : "image";
+        size = Number(document.size || 0);
+        const fileAttribute = attributes.find((attribute) => attribute.fileName);
+        fileName = String(fileAttribute && fileAttribute.fileName || (type === "video" ? "video-" : "image-") + String(message.id));
+      }
+
+      if (!type) continue;
+      items.push({
+        id: Number(message.id),
+        date,
+        type,
+        mimeType: mimeType || (type === "video" ? "video/mp4" : "image/jpeg"),
+        size,
+        fileName,
+        caption: String(message.message || "")
+      });
+    }
+
+    res.json({ peer, chatName: displayName(entity), scanned, limit, possiblyMore: scanned >= limit, count: items.length, items });
+  } catch (err) {
+    console.error("Telegram media catalog failed:", String(err && err.message || "unknown error").slice(0, 160));
+    res.status(502).json({ error: "Could not scan media in this chat." });
+  }
+});
+
 app.get("/api/media", async (req, res) => {
   if (!requireTelegram(res)) return;
   let entity;
