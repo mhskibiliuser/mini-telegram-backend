@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
 const crypto = require("crypto");
+const { Readable } = require("stream");
 const { TelegramClient } = require("teleproto");
 const { StringSession } = require("teleproto/sessions");
 
@@ -9,7 +10,7 @@ const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const INSTANCE_ID = crypto.randomUUID();
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-17-media-export-v8";
+const DEPLOYMENT_VERSION = "2026-12-17-media-export-v9";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
@@ -714,10 +715,6 @@ app.get("/api/media", async (req, res) => {
     const found = await telegramClient.getMessages(entity, { ids: messageId });
     const message = Array.from(found || []).find((m) => Number(m.id) === messageId);
     if (!message || !message.media) return res.status(404).json({ error: "Media not found." });
-    const bytes = await telegramClient.downloadMedia(message, {});
-    if (!bytes || !Buffer.isBuffer(bytes) || bytes.length === 0) {
-      return res.status(502).json({ error: "Telegram returned an empty media file." });
-    }
     const doc = message.media.document;
     const mime = doc && doc.mimeType ? String(doc.mimeType) : "image/jpeg";
     const safeMime = ["image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm", "video/quicktime"].includes(mime.toLowerCase()) ? mime : "application/octet-stream";
@@ -725,17 +722,33 @@ app.get("/api/media", async (req, res) => {
     const fallbackName = safeMime.startsWith("video/") ? "telegram-video.mp4" : "telegram-image.jpg";
     const name = (String(attr && attr.fileName || fallbackName)
       .normalize("NFKD")
-      .replace(/[^\x20-\x7E]/g, "_")
-      .replace(/[\r\n"\\;/:*?<>|]/g, "_")
+      .replace(/[^\\x20-\\x7E]/g, "_")
+      .replace(/[\\r\\n"\\\\;/:*?<>|]/g, "_")
       .slice(0, 120) || fallbackName);
-    res.set({
+    const headers = {
       "Content-Type": safeMime,
-      "Content-Length": String(bytes.length),
       "Content-Disposition": 'inline; filename="' + name + '"',
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff"
+    };
+    const expectedSize = Number(doc && doc.size || 0);
+    if (Number.isSafeInteger(expectedSize) && expectedSize > 0) {
+      headers["Content-Length"] = String(expectedSize);
+    }
+    res.set(headers);
+
+    // Stream chunks directly to the browser so large videos are not fully
+    // buffered in this Node process before the response begins.
+    const mediaStream = Readable.from(telegramClient.iterDownload(message));
+    mediaStream.on("error", (streamError) => {
+      console.error("Telegram media stream failed:", String(streamError && streamError.message || "unknown error").slice(0, 160));
+      if (!res.headersSent) res.status(502).json({ error: "Could not stream this Telegram media." });
+      else res.destroy(streamError);
     });
-    res.send(bytes);
+    res.on("close", () => {
+      if (!res.writableEnded) mediaStream.destroy();
+    });
+    mediaStream.pipe(res);
   } catch (err) {
     console.error("Telegram media download failed:", String(err && err.message || "unknown error").slice(0, 160));
     res.status(502).json({ error: "Could not download this Telegram media." });
