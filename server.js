@@ -8,7 +8,7 @@ const { StringSession } = require("teleproto/sessions");
 const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v6";
+const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v7";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
@@ -42,6 +42,19 @@ const pool = process.env.DATABASE_URL ? new Pool({
   ssl: { rejectUnauthorized: false },
   max: 3,
   connectionTimeoutMillis: 10000
+}) : null;
+
+// Session-level advisory locks must use a direct/unpooled PostgreSQL
+// connection. A transaction-pooling proxy can move queries between sessions
+// and silently break the lifetime guarantee required by pg_advisory_lock.
+const lockPool = process.env.DATABASE_URL_UNPOOLED ? new Pool({
+  connectionString: normalizedDatabaseUrl(process.env.DATABASE_URL_UNPOOLED),
+  ssl: { rejectUnauthorized: false },
+  max: 1,
+  connectionTimeoutMillis: 10000,
+  idleTimeoutMillis: 0,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000
 }) : null;
 
 function encryptionKeyIsValid() {
@@ -106,12 +119,12 @@ function isDuplicatedTelegramAuthError(err) {
 }
 
 async function acquireTelegramLock() {
-  if (!pool || telegramLockLost) return false;
+  if (!lockPool || telegramLockLost) return false;
   if (telegramLockAcquired && telegramLockClient) return true;
   if (telegramLockAcquirePromise) return telegramLockAcquirePromise;
 
   telegramLockAcquirePromise = (async () => {
-    const client = await pool.connect();
+    const client = await lockPool.connect();
     let keepClient = false;
     try {
       const result = await client.query(
@@ -352,9 +365,10 @@ app.get("/api/telegram-check", async (_req, res) => {
     databaseConfigured: Boolean(pool),
     databaseConnected,
     databaseReady,
+    lockDatabaseUnpooledConfigured: Boolean(process.env.DATABASE_URL_UNPOOLED),
     encryptionKeyConfigured: encryptionKeyIsValid(),
     accessKeyConfigured: accessKeyIsValid(),
-    loginEnabled: Boolean(pool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid() && telegramLockAcquired),
+    loginEnabled: Boolean(pool && lockPool && databaseReady && encryptionKeyIsValid() && accessKeyIsValid() && credentialsValid() && telegramLockAcquired),
     telegramLockAcquired,
     telegramLockLost,
     restoreComplete: telegramRestoreComplete,
@@ -375,7 +389,7 @@ app.get("/api/login/status", async (_req, res) => {
 });
 
 app.post("/api/login/start", async (req, res) => {
-  if (!pool || !databaseReady || !encryptionKeyIsValid() || !credentialsValid()) {
+  if (!pool || !lockPool || !databaseReady || !encryptionKeyIsValid() || !credentialsValid()) {
     return res.status(503).json({ error: "Login prerequisites are not ready." });
   }
   if (!telegramLockAcquired) {
@@ -695,6 +709,7 @@ process.on("SIGTERM", async () => {
   if (telegramClient) await telegramClient.disconnect().catch(() => {});
   telegramClient = null;
   await releaseTelegramLock();
+  if (lockPool) await lockPool.end().catch(() => {});
   if (pool) await pool.end().catch(() => {});
   process.exit(0);
 });
