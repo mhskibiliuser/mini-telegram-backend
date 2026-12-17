@@ -11,10 +11,22 @@ const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.ha
 const DEPLOYMENT_VERSION = "2026-12-17-session-recovery-v3";
 
 app.disable("x-powered-by");
+const allowedFrontendOrigins = new Set([
+  FRONTEND_ORIGIN,
+  "https://mini-telegram.hatchable.site"
+].map((value) => {
+  try { return new URL(value).origin; } catch { return ""; }
+}).filter(Boolean));
 app.use(cors({
-  origin: FRONTEND_ORIGIN,
+  origin: (origin, callback) => {
+    // Browsers send an Origin header; normalize configured URLs so a trailing
+    // slash in FRONTEND_ORIGIN does not break every browser API request.
+    if (!origin || allowedFrontendOrigins.has(origin)) return callback(null, true);
+    return callback(new Error("Origin is not allowed by CORS"));
+  },
   methods: ["GET", "POST", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"]
+  allowedHeaders: ["Content-Type", "Authorization"],
+  optionsSuccessStatus: 204
 }));
 app.use(express.json({ limit: "16kb" }));
 
