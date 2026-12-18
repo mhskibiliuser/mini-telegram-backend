@@ -47,6 +47,20 @@ const pool = process.env.DATABASE_URL ? new Pool({
   connectionTimeoutMillis: 10000
 }) : null;
 
+// pg-pool emits "error" when an idle pooled client loses its connection.
+// Without a listener Node treats that event as unhandled and terminates the
+// entire backend process. Mark the DB as unavailable and let the existing
+// runtime recovery path reconnect on the next request instead.
+if (pool) {
+  pool.on("error", (err) => {
+    databaseReady = false;
+    console.error(
+      "PostgreSQL idle pool connection failed; backend remains online and will retry:",
+      String(err && err.message || "unknown error").slice(0, 160)
+    );
+  });
+}
+
 // Session-level advisory locks must use a direct/unpooled PostgreSQL
 // connection. A transaction-pooling proxy can move queries between sessions
 // and silently break the lifetime guarantee required by pg_advisory_lock.
@@ -59,6 +73,26 @@ const lockPool = process.env.DATABASE_URL_UNPOOLED ? new Pool({
   keepAlive: true,
   keepAliveInitialDelayMillis: 10000
 }) : null;
+
+// A lost lock-pool connection releases PostgreSQL's session advisory lock.
+// Do not continue using Telegram under the assumption that this instance
+// still owns the session; disconnect locally and allow a later recovery.
+if (lockPool) {
+  lockPool.on("error", (err) => {
+    console.error(
+      "PostgreSQL Telegram-lock connection failed; this instance must re-acquire ownership:",
+      String(err && err.message || "unknown error").slice(0, 160)
+    );
+    telegramLockAcquired = false;
+    telegramRestoreComplete = false;
+    loginStatus = "instance_standby";
+    if (telegramClient) {
+      const client = telegramClient;
+      telegramClient = null;
+      client.disconnect().catch(() => {});
+    }
+  });
+}
 
 function encryptionKeyIsValid() {
   return /^[a-fA-F0-9]{64}$/.test(process.env.SESSION_ENCRYPTION_KEY || "");
