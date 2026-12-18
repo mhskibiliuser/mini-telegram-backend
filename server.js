@@ -148,6 +148,7 @@ let telegramLockClient = null;
 let telegramLockAcquired = false;
 let telegramLockAcquirePromise = null;
 let telegramLockLost = false;
+let telegramLockHeartbeat = null;
 
 function isDuplicatedTelegramAuthError(err) {
   const details = [err && err.errorMessage, err && err.message, err && err.name]
@@ -183,6 +184,10 @@ async function acquireTelegramLock() {
         telegramLockClient = null;
         telegramLockAcquired = false;
         telegramLockLost = true;
+        if (telegramLockHeartbeat) {
+          clearInterval(telegramLockHeartbeat);
+          telegramLockHeartbeat = null;
+        }
         telegramRestoreComplete = false;
         loginStatus = "instance_standby";
         dialogCache.clear();
@@ -198,6 +203,25 @@ async function acquireTelegramLock() {
         if (loginClient) loginClient.disconnect().catch(() => {});
         try { client.release(true); } catch {}
       });
+
+      // Keep the dedicated advisory-lock connection active. Some managed
+      // PostgreSQL proxies close otherwise-idle sessions after a few minutes.
+      // The lock remains session-scoped; this heartbeat does not release it.
+      telegramLockHeartbeat = setInterval(async () => {
+        if (telegramLockClient !== client || telegramLockLost) return;
+        try {
+          await client.query("SELECT 1");
+        } catch (err) {
+          console.error(
+            "PostgreSQL Telegram-lock heartbeat failed:",
+            String(err && err.message || "connection error").slice(0, 140)
+          );
+          // The client's error listener above performs the fail-closed cleanup.
+        }
+      }, 30000);
+      if (typeof telegramLockHeartbeat.unref === "function") {
+        telegramLockHeartbeat.unref();
+      }
       return true;
     } catch (err) {
       if (!keepClient) client.release(true);
@@ -216,6 +240,10 @@ async function releaseTelegramLock() {
   const client = telegramLockClient;
   telegramLockClient = null;
   telegramLockAcquired = false;
+  if (telegramLockHeartbeat) {
+    clearInterval(telegramLockHeartbeat);
+    telegramLockHeartbeat = null;
+  }
   if (!client) return;
   try {
     await client.query(
