@@ -904,6 +904,11 @@ async function processCloudTask(task) {
     console.error("Cloud queue upload failed:", String(task.id), message);
   } finally {
     cloudTaskBusy = false;
+    // Keep draining while the backend process is alive; the cron trigger is
+    // a recovery wake-up, not a one-file-per-minute rate limiter.
+    setImmediate(() => cloudQueueTick().catch(err => {
+      console.error("Cloud queue continuation failed:", String(err && err.message || "unknown error").slice(0, 160));
+    }));
   }
 }
 
