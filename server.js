@@ -571,16 +571,16 @@ async function streamTelegramFileToUdrop(message, details, folderId, retryAuth =
     ["folder_id", folderId]
   ];
   const fieldBuffers = fields.map(([name, value]) => Buffer.from(
-    "--" + boundary + "\\r\\n" +
-    'Content-Disposition: form-data; name="' + name + '"' + "\\r\\n\\r\\n" +
-    String(value) + "\\r\\n"
+    "--" + boundary + "\r\n" +
+    'Content-Disposition: form-data; name="' + name + '"' + "\r\n\r\n" +
+    String(value) + "\r\n"
   ));
   const fileHeader = Buffer.from(
-    "--" + boundary + "\\r\\n" +
-    'Content-Disposition: form-data; name="upload_file"; filename="' + details.fileName.replace(/["\\\\]/g, "_") + '"' + "\\r\\n" +
-    "Content-Type: " + details.mimeType + "\\r\\n\\r\\n"
+    "--" + boundary + "\r\n" +
+    'Content-Disposition: form-data; name="upload_file"; filename="' + details.fileName.replace(/["\\\\]/g, "_") + '"' + "\r\n" +
+    "Content-Type: " + details.mimeType + "\r\n\r\n"
   );
-  const closing = Buffer.from("\\r\\n--" + boundary + "--\\r\\n");
+  const closing = Buffer.from("\r\n--" + boundary + "--\r\n");
   const contentLength = fieldBuffers.reduce((total, part) => total + part.length, 0) +
     fileHeader.length + details.size + closing.length;
 
@@ -1065,7 +1065,7 @@ app.get("/api/media", async (req, res) => {
     const name = (String(attr && attr.fileName || fallbackName)
       .normalize("NFKD")
       .replace(/[^\\x20-\\x7E]/g, "_")
-      .replace(/[\\r\\n"\\\\;/:*?<>|]/g, "_")
+      .replace(/[\r\n"\\\\;/:*?<>|]/g, "_")
       .slice(0, 120) || fallbackName);
     const headers = {
       "Content-Type": safeMime,
