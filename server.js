@@ -515,7 +515,8 @@ function mediaFileDetails(message) {
   if (!type) throw new Error("Only photo, image and video messages can be uploaded.");
 
   const photoSizes = photo && Array.isArray(photo.sizes) ? photo.sizes : [];
-  const size = Number(doc && doc.size || photoSizes.at(-1)?.size || 0);
+  const lastPhotoSize = photoSizes.at(-1);
+  const size = Number(doc && doc.size || lastPhotoSize?.size || lastPhotoSize?.sizes?.at(-1) || 0);
   if (!Number.isSafeInteger(size) || size <= 0) {
     throw new Error("Telegram did not provide a reliable file size; this media cannot be safely streamed to UDrop.");
   }
@@ -527,7 +528,7 @@ function mediaFileDetails(message) {
   return { type, mimeType: mime || (type === "video" ? "video/mp4" : "image/jpeg"), size, fileName };
 }
 
-async function streamTelegramFileToUdrop(message, details, folderId) {
+async function streamTelegramFileToUdrop(message, details, folderId, retryAuth = true) {
   const auth = await getUdropAuth();
   const boundary = "----MiniTelegramUDrop" + crypto.randomBytes(18).toString("hex");
   const fields = [
@@ -577,8 +578,13 @@ async function streamTelegramFileToUdrop(message, details, folderId) {
   });
   const data = await response.json().catch(() => ({}));
   udropLastActivity = Date.now();
+  const uploadError = String(data.response || "");
+  if (retryAuth && (response.status === 401 || /could not validate access_token|bad or expired token/i.test(uploadError))) {
+    udropAuthCache = null;
+    return streamTelegramFileToUdrop(message, details, folderId, false);
+  }
   if (!response.ok || data._status === "error") {
-    const error = new Error(String(data.response || "UDrop upload failed (" + response.status + ").").slice(0, 220));
+    const error = new Error(uploadError.slice(0, 220) || ("UDrop upload failed (" + response.status + ")."));
     error.statusCode = response.status === 429 ? 429 : 502;
     throw error;
   }
