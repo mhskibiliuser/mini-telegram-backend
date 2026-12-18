@@ -965,10 +965,11 @@ app.get("/api/media/catalog", async (req, res) => {
   const requestedLimit = Number(req.query.limit || 500);
   const limit = Number.isFinite(requestedLimit) ? Math.min(1000, Math.max(1, Math.floor(requestedLimit))) : 500;
   const offsetId = req.query.offsetId === undefined ? 0 : Number(req.query.offsetId);
+  const minId = req.query.minId === undefined ? 0 : Number(req.query.minId);
   const from = req.query.from === undefined ? null : Number(req.query.from);
   const to = req.query.to === undefined ? null : Number(req.query.to);
   if (!peer) return res.status(400).json({ error: "A chat is required." });
-  if (!Number.isSafeInteger(offsetId) || offsetId < 0) {
+  if (!Number.isSafeInteger(offsetId) || offsetId < 0 || !Number.isSafeInteger(minId) || minId < 0 || (offsetId && minId)) {
     return res.status(400).json({ error: "The media history cursor is invalid." });
   }
   if ((from !== null && !Number.isFinite(from)) || (to !== null && !Number.isFinite(to))) {
@@ -987,7 +988,10 @@ app.get("/api/media/catalog", async (req, res) => {
     const items = [];
     let scanned = 0;
     let nextOffsetId = null;
-    for await (const message of telegramClient.iterMessages(entity, { limit, ...(offsetId ? { offsetId } : {}) })) {
+    const iteratorOptions = minId
+      ? { limit, minId, reverse: true }
+      : { limit, ...(offsetId ? { offsetId } : {}) };
+    for await (const message of telegramClient.iterMessages(entity, iteratorOptions)) {
       scanned += 1;
       nextOffsetId = Number(message.id);
       const date = Number(message.date || 0);
@@ -1030,7 +1034,7 @@ app.get("/api/media/catalog", async (req, res) => {
 
     res.json({
       peer, chatName: displayName(entity), scanned, limit,
-      offsetId, nextOffsetId: scanned >= limit ? nextOffsetId : null,
+      offsetId, minId, nextOffsetId: scanned >= limit ? nextOffsetId : null,
       hasMore: scanned >= limit, possiblyMore: scanned >= limit,
       count: items.length, items
     });
