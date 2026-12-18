@@ -28,7 +28,7 @@ export default {
       return Response.json({ service: "mini-telegram-cloud-waker", configured: Boolean(env.BACKEND_ACCESS_KEY) });
     }
     if (url.pathname === "/tick" && request.method === "POST") {
-      const supplied = (request.headers.get("Authorization") || "").replace(/^Bearer\\s+/i, "");
+      const supplied = (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
       if (!env.WORKER_CONTROL_TOKEN || supplied !== env.WORKER_CONTROL_TOKEN) {
         return new Response("Unauthorized", { status: 401 });
       }
