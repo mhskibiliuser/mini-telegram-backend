@@ -387,6 +387,7 @@ app.use("/api", requireAccess);
 // UDrop API credentials stay on the backend. Never expose these values to browsers.
 const UDROP_API_BASE = "https://www.udrop.com/api/v2";
 let udropAuthCache = null;
+let udropAuthPromise = null;
 let udropLastActivity = 0;
 const udropFolderCache = new Map();
 
@@ -403,40 +404,48 @@ function udropSafeName(value, fallback) {
 async function getUdropAuth(force = false) {
   const key1 = String(process.env.UDROP_API_KEY1 || "").trim();
   const key2 = String(process.env.UDROP_API_KEY2 || "").trim();
-  if (!/^\\w{64}$/.test(key1) || !/^\\w{64}$/.test(key2)) {
+  if (key1.length !== 64 || key2.length !== 64) {
     const error = new Error("UDrop API keys are not configured on the backend. Add UDROP_API_KEY1 and UDROP_API_KEY2 to Enzonic.");
     error.statusCode = 503;
     throw error;
   }
 
-  // UDrop says tokens expire after one hour of inactivity. Re-authorize
-  // after 50 minutes idle while reusing the same token during active batches.
+  // UDrop tokens expire after one hour idle. Serialize refresh so concurrent
+  // status requests do not create multiple tokens for the same account.
   if (!force && udropAuthCache && Date.now() - udropLastActivity < 50 * 60 * 1000) {
     return udropAuthCache;
   }
+  if (udropAuthPromise) return udropAuthPromise;
 
-  const body = new URLSearchParams({ key1, key2 });
-  const response = await fetch(UDROP_API_BASE + "/authorize", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-    signal: AbortSignal.timeout(20000)
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || data._status !== "success" || !data.data?.access_token || !data.data?.account_id) {
-    const error = new Error(String(data.response || "UDrop authorization failed. Check the two API keys in Enzonic.").slice(0, 220));
-    error.statusCode = response.status === 401 ? 401 : 502;
-    throw error;
+  udropAuthPromise = (async () => {
+    const body = new URLSearchParams({ key1, key2 });
+    const response = await fetch(UDROP_API_BASE + "/authorize", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+      signal: AbortSignal.timeout(20000)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data._status !== "success" || !data.data?.access_token || !data.data?.account_id) {
+      const error = new Error(String(data.response || "UDrop authorization failed. Check the two API keys in Enzonic.").slice(0, 220));
+      error.statusCode = response.status === 401 ? 401 : 502;
+      throw error;
+    }
+
+    udropAuthCache = {
+      access_token: String(data.data.access_token),
+      account_id: String(data.data.account_id)
+    };
+    udropLastActivity = Date.now();
+    return udropAuthCache;
+  })();
+
+  try {
+    return await udropAuthPromise;
+  } finally {
+    udropAuthPromise = null;
   }
-
-  udropAuthCache = {
-    access_token: String(data.data.access_token),
-    account_id: String(data.data.account_id)
-  };
-  udropLastActivity = Date.now();
-  return udropAuthCache;
 }
-
 async function udropPost(endpoint, fields = {}, retryAuth = true) {
   const auth = await getUdropAuth();
   const body = new URLSearchParams({
