@@ -10,7 +10,7 @@ const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const INSTANCE_ID = crypto.randomUUID();
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-17-media-export-v9";
+const DEPLOYMENT_VERSION = "2026-12-18-udrop-integration-v10";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
@@ -383,6 +383,284 @@ app.get("/api/telegram-check", async (_req, res) => {
 
 // All account operations require the private bearer key.
 app.use("/api", requireAccess);
+
+// UDrop API credentials stay on the backend. Never expose these values to browsers.
+const UDROP_API_BASE = "https://www.udrop.com/api/v2";
+let udropAuthCache = null;
+let udropLastActivity = 0;
+const udropFolderCache = new Map();
+
+function udropSafeName(value, fallback) {
+  const cleaned = String(value || "")
+    .normalize("NFKC")
+    .replace(/[\\\\/:*?"<>|\\x00-\\x1F]/g, "_")
+    .replace(/\\s+/g, " ")
+    .replace(/[. ]+$/g, "")
+    .slice(0, 100);
+  return cleaned || fallback;
+}
+
+async function getUdropAuth(force = false) {
+  const key1 = String(process.env.UDROP_API_KEY1 || "").trim();
+  const key2 = String(process.env.UDROP_API_KEY2 || "").trim();
+  if (!/^\\w{64}$/.test(key1) || !/^\\w{64}$/.test(key2)) {
+    const error = new Error("UDrop API keys are not configured on the backend. Add UDROP_API_KEY1 and UDROP_API_KEY2 to Enzonic.");
+    error.statusCode = 503;
+    throw error;
+  }
+
+  // UDrop says tokens expire after one hour of inactivity. Re-authorize
+  // after 50 minutes idle while reusing the same token during active batches.
+  if (!force && udropAuthCache && Date.now() - udropLastActivity < 50 * 60 * 1000) {
+    return udropAuthCache;
+  }
+
+  const body = new URLSearchParams({ key1, key2 });
+  const response = await fetch(UDROP_API_BASE + "/authorize", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+    signal: AbortSignal.timeout(20000)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data._status !== "success" || !data.data?.access_token || !data.data?.account_id) {
+    const error = new Error(String(data.response || "UDrop authorization failed. Check the two API keys in Enzonic.").slice(0, 220));
+    error.statusCode = response.status === 401 ? 401 : 502;
+    throw error;
+  }
+
+  udropAuthCache = {
+    access_token: String(data.data.access_token),
+    account_id: String(data.data.account_id)
+  };
+  udropLastActivity = Date.now();
+  return udropAuthCache;
+}
+
+async function udropPost(endpoint, fields = {}, retryAuth = true) {
+  const auth = await getUdropAuth();
+  const body = new URLSearchParams({
+    access_token: auth.access_token,
+    account_id: auth.account_id,
+    ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined && value !== null && value !== ""))
+  });
+  const response = await fetch(UDROP_API_BASE + endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+    signal: AbortSignal.timeout(30000)
+  });
+  const data = await response.json().catch(() => ({}));
+  udropLastActivity = Date.now();
+
+  const errorText = String(data.response || "");
+  if (retryAuth && (response.status === 401 || /could not validate access_token|bad or expired token/i.test(errorText))) {
+    udropAuthCache = null;
+    return udropPost(endpoint, fields, false);
+  }
+  if (!response.ok || data._status === "error") {
+    const error = new Error(errorText.slice(0, 220) || ("UDrop request failed (" + response.status + ")."));
+    error.statusCode = response.status === 429 ? 429 : 502;
+    throw error;
+  }
+  return data;
+}
+
+async function ensureUdropFolder(folderName, parentId = null) {
+  const safeName = udropSafeName(folderName, "Telegram media");
+  const cacheKey = String(parentId || "root") + "::" + safeName.toLowerCase();
+  const cached = udropFolderCache.get(cacheKey);
+  if (cached) return cached;
+
+  const listing = await udropPost("/folder/listing", parentId ? { parent_folder_id: parentId } : {});
+  const folders = Array.isArray(listing.data?.folders) ? listing.data.folders : [];
+  const existing = folders.find(folder =>
+    String(folder.folderName || "").toLowerCase() === safeName.toLowerCase()
+  );
+  if (existing && existing.id) {
+    const id = String(existing.id);
+    udropFolderCache.set(cacheKey, id);
+    return id;
+  }
+
+  const fields = { folder_name: safeName, is_public: "0" };
+  if (parentId) fields.parent_id = parentId;
+  const created = await udropPost("/folder/create", fields);
+  const id = created.data && created.data.id;
+  if (!id) throw new Error("UDrop created a folder but did not return its ID.");
+  const folderId = String(id);
+  udropFolderCache.set(cacheKey, folderId);
+  return folderId;
+}
+
+function mediaFileDetails(message) {
+  const media = message && message.media;
+  if (!media) throw new Error("Telegram message has no media.");
+  const doc = media.document;
+  const photo = media.photo;
+  const attributes = doc && Array.isArray(doc.attributes) ? doc.attributes : [];
+  const videoAttribute = attributes.find(attribute => attribute.className === "DocumentAttributeVideo");
+  const mime = doc && doc.mimeType ? String(doc.mimeType).toLowerCase() : (photo ? "image/jpeg" : "");
+  const type = photo ? "image" : (doc && (mime.startsWith("image/") || mime.startsWith("video/") || videoAttribute)
+    ? (mime.startsWith("video/") || videoAttribute ? "video" : "image") : null);
+  if (!type) throw new Error("Only photo, image and video messages can be uploaded.");
+
+  const photoSizes = photo && Array.isArray(photo.sizes) ? photo.sizes : [];
+  const size = Number(doc && doc.size || photoSizes.at(-1)?.size || 0);
+  if (!Number.isSafeInteger(size) || size <= 0) {
+    throw new Error("Telegram did not provide a reliable file size; this media cannot be safely streamed to UDrop.");
+  }
+  const fileAttribute = attributes.find(attribute => attribute.fileName);
+  const defaultExtension = type === "video" ? "mp4" : (mime.split("/")[1] || "jpg").replace(/[^a-z0-9]/g, "");
+  const original = String(fileAttribute && fileAttribute.fileName || (type + "-" + String(message.id) + "." + defaultExtension));
+  const safeOriginal = udropSafeName(original, type + "-" + String(message.id) + "." + defaultExtension);
+  const fileName = String(message.id).padStart(8, "0") + "_" + safeOriginal;
+  return { type, mimeType: mime || (type === "video" ? "video/mp4" : "image/jpeg"), size, fileName };
+}
+
+async function streamTelegramFileToUdrop(message, details, folderId) {
+  const auth = await getUdropAuth();
+  const boundary = "----MiniTelegramUDrop" + crypto.randomBytes(18).toString("hex");
+  const fields = [
+    ["access_token", auth.access_token],
+    ["account_id", auth.account_id],
+    ["folder_id", folderId]
+  ];
+  const fieldBuffers = fields.map(([name, value]) => Buffer.from(
+    "--" + boundary + "\\r\\n" +
+    'Content-Disposition: form-data; name="' + name + '"' + "\\r\\n\\r\\n" +
+    String(value) + "\\r\\n"
+  ));
+  const fileHeader = Buffer.from(
+    "--" + boundary + "\\r\\n" +
+    'Content-Disposition: form-data; name="upload_file"; filename="' + details.fileName.replace(/["\\\\]/g, "_") + '"' + "\\r\\n" +
+    "Content-Type: " + details.mimeType + "\\r\\n\\r\\n"
+  );
+  const closing = Buffer.from("\\r\\n--" + boundary + "--\\r\\n");
+  const contentLength = fieldBuffers.reduce((total, part) => total + part.length, 0) +
+    fileHeader.length + details.size + closing.length;
+
+  const bodyStream = Readable.from((async function* () {
+    for (const part of fieldBuffers) yield part;
+    yield fileHeader;
+    let sent = 0;
+    for await (const chunk of telegramClient.iterDownload(message)) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      sent += buffer.length;
+      if (sent > details.size) throw new Error("Telegram streamed more bytes than the media metadata reported.");
+      yield buffer;
+    }
+    if (sent !== details.size) {
+      throw new Error("Telegram media stream ended early (" + sent + " of " + details.size + " bytes).");
+    }
+    yield closing;
+  })());
+
+  const response = await fetch(UDROP_API_BASE + "/file/upload", {
+    method: "POST",
+    headers: {
+      "Content-Type": "multipart/form-data; boundary=" + boundary,
+      "Content-Length": String(contentLength)
+    },
+    body: bodyStream,
+    duplex: "half",
+    signal: AbortSignal.timeout(20 * 60 * 1000)
+  });
+  const data = await response.json().catch(() => ({}));
+  udropLastActivity = Date.now();
+  if (!response.ok || data._status === "error") {
+    const error = new Error(String(data.response || "UDrop upload failed (" + response.status + ").").slice(0, 220));
+    error.statusCode = response.status === 429 ? 429 : 502;
+    throw error;
+  }
+  const uploaded = Array.isArray(data.data) ? data.data[0] : data.data;
+  if (!uploaded || uploaded.error) {
+    throw new Error(String(uploaded && uploaded.error || data.response || "UDrop did not confirm the upload."));
+  }
+  return uploaded;
+}
+
+
+
+app.get("/api/udrop/status", async (_req, res) => {
+  try {
+    const [account, packageInfo] = await Promise.all([
+      udropPost("/account/info"),
+      udropPost("/account/package")
+    ]);
+    res.json({
+      connected: true,
+      username: String(account.data?.username || ""),
+      status: String(account.data?.status || ""),
+      plan: String(packageInfo.data?.label || packageInfo.data?.level_type || "UDrop account"),
+      canUpload: String(packageInfo.data?.can_upload ?? "1") === "1",
+      maxUploadSize: Number(packageInfo.data?.max_upload_size || 0),
+      maxUploadSizeLabel: packageInfo.data?.max_upload_size
+        ? (Number(packageInfo.data.max_upload_size) / 1024 / 1024).toFixed(0) + " MB"
+        : "Not specified",
+      chunkedUploads: false
+    });
+  } catch (err) {
+    res.status(err.statusCode || 502).json({ error: String(err.message || "Could not connect to UDrop.") });
+  }
+});
+
+app.get("/api/udrop/folders", async (_req, res) => {
+  try {
+    const result = await udropPost("/folder/listing");
+    res.json({
+      folders: Array.isArray(result.data?.folders) ? result.data.folders.map(folder => ({
+        id: String(folder.id),
+        name: String(folder.folderName || ""),
+        parentId: folder.parentId === null ? null : String(folder.parentId)
+      })) : []
+    });
+  } catch (err) {
+    res.status(err.statusCode || 502).json({ error: String(err.message || "Could not list UDrop folders.") });
+  }
+});
+
+app.post("/api/udrop/upload-telegram-media", async (req, res) => {
+  if (!requireTelegram(res)) return;
+  const peer = String(req.body.peer || "");
+  const messageId = Number(req.body.message);
+  const chatName = udropSafeName(req.body.chatName, "Telegram chat");
+  const dateFolder = udropSafeName(req.body.dateFolder, "Unknown date");
+  if (!peer || !Number.isSafeInteger(messageId) || messageId <= 0) {
+    return res.status(400).json({ error: "A valid Telegram chat and message ID are required." });
+  }
+
+  try {
+    const entity = await resolveDialog(peer);
+    if (!entity) return res.status(404).json({ error: "Telegram chat could not be found." });
+    const found = await telegramClient.getMessages(entity, { ids: messageId });
+    const message = Array.from(found || []).find(item => Number(item.id) === messageId);
+    if (!message || !message.media) return res.status(404).json({ error: "Telegram media message was not found." });
+
+    const details = mediaFileDetails(message);
+    const auth = await getUdropAuth();
+    void auth; // Authorization is verified before creating destination folders.
+    const chatFolderId = await ensureUdropFolder(chatName);
+    const dateFolderId = await ensureUdropFolder(dateFolder, chatFolderId);
+    const uploaded = await streamTelegramFileToUdrop(message, details, dateFolderId);
+
+    res.json({
+      uploaded: true,
+      chatName,
+      dateFolder,
+      folderId: dateFolderId,
+      name: String(uploaded.name || details.fileName),
+      size: Number(uploaded.size || details.size),
+      fileId: String(uploaded.file_id || ""),
+      shortUrl: String(uploaded.short_url || ""),
+      url: String(uploaded.url || ""),
+      type: details.type
+    });
+  } catch (err) {
+    console.error("UDrop Telegram media upload failed:", String(err && err.message || "unknown error").slice(0, 180));
+    res.status(err.statusCode || 502).json({ error: String(err && err.message || "Could not upload this Telegram media to UDrop.").slice(0, 220) });
+  }
+});
 
 app.get("/api/login/status", async (_req, res) => {
   if ((!telegramRestoreComplete || !telegramLockAcquired) && pool) {
