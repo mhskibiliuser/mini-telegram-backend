@@ -149,6 +149,8 @@ let telegramLockAcquired = false;
 let telegramLockAcquirePromise = null;
 let telegramLockLost = false;
 let telegramLockHeartbeat = null;
+let telegramReconnectPromise = null;
+let telegramReconnectLastAttempt = 0;
 
 function isDuplicatedTelegramAuthError(err) {
   const details = [err && err.errorMessage, err && err.message, err && err.name]
@@ -308,7 +310,14 @@ async function restoreSession() {
       }
 
       const session = decryptSession(result.rows[0].encrypted_session);
-      client = new TelegramClient(new StringSession(session), Number(process.env.TG_API_ID), process.env.TG_API_HASH, {});
+      client = new TelegramClient(new StringSession(session), Number(process.env.TG_API_ID), process.env.TG_API_HASH, {
+        autoReconnect: true,
+        reconnectRetries: Infinity,
+        connectionRetries: 5
+      });
+      client.onReconnecting(() => console.warn("Telegram transport is reconnecting."));
+      client.onReconnect(() => console.log("Telegram transport reconnected."));
+      client.onDisconnect(() => console.warn("Telegram transport disconnected."));
       await client.connect();
 
       if (await client.checkAuthorization()) {
@@ -347,6 +356,51 @@ async function restoreSession() {
   } finally {
     sessionRestorePromise = null;
   }
+}
+
+async function recoverTelegramConnection() {
+  if (!telegramLockAcquired || telegramLockLost || !telegramClient || loginStatus !== "logged_in") return false;
+  const client = telegramClient;
+  if (client.connected === true) return true;
+  if (client.connected !== false) return false;
+  if (telegramReconnectPromise) return telegramReconnectPromise;
+  if (Date.now() - telegramReconnectLastAttempt < 15000) return false;
+
+  telegramReconnectLastAttempt = Date.now();
+  telegramReconnectPromise = (async () => {
+    telegramRestoreComplete = false;
+    console.warn("Telegram transport is disconnected; attempting controlled reconnect.");
+    try {
+      // Reuse the existing authorized client/session. Never create a second
+      // Telegram client while this process owns the PostgreSQL advisory lock.
+      await client.connect();
+      if (telegramClient !== client || !telegramLockAcquired || telegramLockLost) return false;
+      if (client.connected !== true) throw new Error("Telegram transport remained disconnected after connect().");
+
+      const authorized = await client.checkAuthorization();
+      if (!authorized) {
+        loginStatus = "logged_out";
+        dialogCache.clear();
+        telegramClient = null;
+        await client.disconnect().catch(() => {});
+        console.error("Telegram reconnected, but the saved authorization is no longer valid; sign-in is required.");
+        return false;
+      }
+
+      loginStatus = "logged_in";
+      telegramRestoreComplete = true;
+      console.log("Telegram connection recovery completed; session remains authorized.");
+      return true;
+    } catch (err) {
+      telegramRestoreComplete = false;
+      console.error("Telegram connection recovery failed:", String(err && err.message || "unknown error").slice(0, 160));
+      return false;
+    } finally {
+      telegramReconnectPromise = null;
+    }
+  })();
+
+  return telegramReconnectPromise;
 }
 
 async function recoverRuntime() {
@@ -1193,7 +1247,18 @@ app.listen(PORT, "0.0.0.0", async () => {
   }
   console.log("Telegram restore check complete:", telegramRestoreComplete ? loginStatus : "restoring");
 });
+const telegramConnectionWatchdog = setInterval(() => {
+  if (telegramLockAcquired && !telegramLockLost && telegramClient &&
+      loginStatus === "logged_in" && telegramClient.connected === false) {
+    recoverTelegramConnection().catch((err) => {
+      console.error("Telegram connection watchdog failed:", String(err && err.message || "unknown error").slice(0, 140));
+    });
+  }
+}, 15000);
+if (typeof telegramConnectionWatchdog.unref === "function") telegramConnectionWatchdog.unref();
+
 process.on("SIGTERM", async () => {
+  clearInterval(telegramConnectionWatchdog);
   const loginClient = pending && pending.client;
   clearPending(new Error("Server shutting down"));
   if (loginClient) await loginClient.disconnect().catch(() => {});
