@@ -271,6 +271,39 @@ async function initializeDatabase() {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS cloud_export_jobs (
+        id UUID PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'scanning',
+        chats JSONB NOT NULL,
+        chat_index INTEGER NOT NULL DEFAULT 0,
+        offset_id BIGINT NOT NULL DEFAULT 0,
+        include_images BOOLEAN NOT NULL DEFAULT TRUE,
+        include_videos BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_error TEXT
+      )
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS cloud_export_tasks (
+        id BIGSERIAL PRIMARY KEY,
+        job_id UUID NOT NULL REFERENCES cloud_export_jobs(id) ON DELETE CASCADE,
+        peer TEXT NOT NULL,
+        chat_name TEXT NOT NULL,
+        message_id BIGINT NOT NULL,
+        message_date BIGINT NOT NULL,
+        media_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        claimed_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        result_url TEXT,
+        error TEXT,
+        UNIQUE(job_id, peer, message_id)
+      )
+    `);
+    await pool.query("CREATE INDEX IF NOT EXISTS cloud_export_tasks_pending_idx ON cloud_export_tasks(status, id)");
+    await pool.query("CREATE INDEX IF NOT EXISTS cloud_export_jobs_status_idx ON cloud_export_jobs(status, created_at)");
     await pool.query("SELECT 1");
     databaseReady = true;
   })();
@@ -782,6 +815,206 @@ app.get("/api/udrop/folders", async (_req, res) => {
     });
   } catch (err) {
     res.status(err.statusCode || 502).json({ error: String(err.message || "Could not list UDrop folders.") });
+  }
+});
+
+
+// Cloud upload queue: PostgreSQL is the durable source of truth. The Worker
+// only wakes this backend; Telegram downloads and UDrop transfers stay here.
+let cloudTaskBusy = false;
+let cloudTickBusy = false;
+const cloudDateLabel = seconds => new Intl.DateTimeFormat("en-SG", {
+  day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Singapore"
+}).format(new Date(Number(seconds) * 1000));
+
+async function scanCloudJobPage(job) {
+  const chats = Array.isArray(job.chats) ? job.chats : [];
+  const index = Number(job.chat_index || 0);
+  if (index >= chats.length) {
+    await pool.query("UPDATE cloud_export_jobs SET status='uploading', updated_at=NOW() WHERE id=$1", [job.id]);
+    return;
+  }
+  const chat = chats[index];
+  const entity = await resolveDialog(String(chat.id));
+  if (!entity) throw new Error("A selected Telegram chat is no longer available: " + String(chat.title || chat.id));
+  const limit = 100;
+  const offsetId = Number(job.offset_id || 0);
+  let scanned = 0;
+  let nextOffsetId = offsetId;
+  const found = [];
+  for await (const message of telegramClient.iterMessages(entity, { limit, ...(offsetId ? { offsetId } : {}) })) {
+    scanned++;
+    nextOffsetId = Number(message.id);
+    if (!message.media) continue;
+    const doc = message.media.document;
+    const photo = message.media.photo;
+    const attrs = doc && Array.isArray(doc.attributes) ? doc.attributes : [];
+    const videoAttr = attrs.find(a => a.className === "DocumentAttributeVideo");
+    const mime = doc && doc.mimeType ? String(doc.mimeType).toLowerCase() : "";
+    const type = photo ? "image" : (doc && (mime.startsWith("image/") || mime.startsWith("video/") || videoAttr)
+      ? (mime.startsWith("video/") || videoAttr ? "video" : "image") : null);
+    if (!type || (type === "image" && !job.include_images) || (type === "video" && !job.include_videos)) continue;
+    found.push({
+      peer: String(chat.id), chatName: udropSafeName(chat.title, "Telegram chat"),
+      messageId: Number(message.id), date: Number(message.date || 0), type
+    });
+  }
+  for (const item of found) {
+    await pool.query(
+      `INSERT INTO cloud_export_tasks (job_id, peer, chat_name, message_id, message_date, media_type)
+       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (job_id, peer, message_id) DO NOTHING`,
+      [job.id, item.peer, item.chatName, item.messageId, item.date, item.type]
+    );
+  }
+  const finishedChat = scanned < limit;
+  const nextIndex = finishedChat ? index + 1 : index;
+  const nextCursor = finishedChat ? 0 : nextOffsetId;
+  const allScanned = nextIndex >= chats.length;
+  await pool.query(
+    "UPDATE cloud_export_jobs SET chat_index=$2, offset_id=$3, status=$4, updated_at=NOW() WHERE id=$1",
+    [job.id, nextIndex, nextCursor, allScanned ? "uploading" : "scanning"]
+  );
+}
+
+async function processCloudTask(task) {
+  try {
+    const entity = await resolveDialog(task.peer);
+    if (!entity) throw new Error("Telegram chat could not be found.");
+    const found = await telegramClient.getMessages(entity, { ids: Number(task.message_id) });
+    const message = Array.from(found || []).find(item => Number(item.id) === Number(task.message_id));
+    if (!message || !message.media) throw new Error("Telegram media message was not found.");
+    const details = mediaFileDetails(message);
+    if (details.type !== task.media_type) throw new Error("Media type changed since the queue was scanned.");
+    await getUdropAuth();
+    const chatFolderId = await ensureUdropFolder(task.chat_name);
+    const dateFolderId = await ensureUdropFolder(cloudDateLabel(task.message_date), chatFolderId);
+    const uploaded = await streamTelegramFileToUdrop(message, details, dateFolderId);
+    const url = String(uploaded.url || uploaded.short_url || "");
+    await pool.query(
+      "UPDATE cloud_export_tasks SET status='uploaded', completed_at=NOW(), result_url=$2, error=NULL WHERE id=$1",
+      [task.id, url]
+    );
+    console.log("Cloud queue upload completed:", String(task.id));
+  } catch (err) {
+    const message = String(err && err.message || "Upload failed").slice(0, 220);
+    await pool.query(
+      "UPDATE cloud_export_tasks SET status='failed', completed_at=NOW(), error=$2 WHERE id=$1",
+      [task.id, message]
+    ).catch(() => {});
+    console.error("Cloud queue upload failed:", String(task.id), message);
+  } finally {
+    cloudTaskBusy = false;
+    // Keep draining while the backend process is alive; the cron trigger is
+    // a recovery wake-up, not a one-file-per-minute rate limiter.
+    setImmediate(() => cloudQueueTick().catch(err => {
+      console.error("Cloud queue continuation failed:", String(err && err.message || "unknown error").slice(0, 160));
+    }));
+  }
+}
+
+async function cloudQueueTick() {
+  if (cloudTickBusy || !pool || !databaseReady || !telegramLockAcquired || !telegramRestoreComplete ||
+      !telegramClient || loginStatus !== "logged_in") return { ready: false };
+  cloudTickBusy = true;
+  try {
+    // Never automatically retry a task whose transfer process vanished: UDrop
+    // may have accepted the file before the backend lost its response.
+    await pool.query(
+      "UPDATE cloud_export_tasks SET status='uncertain', error='Transfer worker stopped before confirming the result; check UDrop before retrying.' WHERE status='processing' AND claimed_at < NOW() - INTERVAL '6 hours'"
+    );
+    const jobs = await pool.query(
+      "SELECT * FROM cloud_export_jobs WHERE status IN ('scanning','uploading') ORDER BY created_at ASC LIMIT 1"
+    );
+    const job = jobs.rows[0];
+    if (!job) return { ready: true, idle: true };
+    if (job.status === "scanning") {
+      await scanCloudJobPage(job);
+    }
+    if (!cloudTaskBusy) {
+      const claimed = await pool.query(`
+        UPDATE cloud_export_tasks
+           SET status='processing', claimed_at=NOW(), error=NULL
+         WHERE id = (
+           SELECT id FROM cloud_export_tasks
+            WHERE job_id=$1 AND status='pending'
+            ORDER BY id ASC
+            FOR UPDATE SKIP LOCKED LIMIT 1
+         )
+        RETURNING *
+      `, [job.id]);
+      if (claimed.rows[0]) {
+        cloudTaskBusy = true;
+        setImmediate(() => processCloudTask(claimed.rows[0]).catch(err => {
+          cloudTaskBusy = false;
+          console.error("Cloud queue task runner failed:", String(err && err.message || "unknown error").slice(0,160));
+        }));
+      }
+    }
+    const counts = await pool.query(
+      "SELECT status, COUNT(*)::int AS count FROM cloud_export_tasks WHERE job_id=$1 GROUP BY status",
+      [job.id]
+    );
+    const scanState = await pool.query("SELECT status, chat_index, offset_id, chats FROM cloud_export_jobs WHERE id=$1", [job.id]);
+    const state = scanState.rows[0];
+    const totals = Object.fromEntries(counts.rows.map(row => [row.status, Number(row.count)]));
+    const scanComplete = state && Number(state.chat_index) >= (Array.isArray(state.chats) ? state.chats.length : 0);
+    if (scanComplete && !totals.pending && !totals.processing) {
+      const hasIssues = Boolean(totals.failed || totals.uncertain);
+      await pool.query("UPDATE cloud_export_jobs SET status=$2, updated_at=NOW() WHERE id=$1",
+        [job.id, hasIssues ? "completed_with_errors" : "completed"]);
+    }
+    return { ready: true, jobId: job.id, counts: totals };
+  } finally {
+    cloudTickBusy = false;
+  }
+}
+
+app.post("/api/cloud-queue/start", async (req, res) => {
+  if (!requireTelegram(res)) return;
+  const input = Array.isArray(req.body.chats) ? req.body.chats : [];
+  const chats = input.slice(0, 20).map(chat => ({
+    id: String(chat && chat.id || "").trim(),
+    title: udropSafeName(chat && chat.title, "Telegram chat")
+  })).filter(chat => chat.id);
+  if (!chats.length) return res.status(400).json({ error: "Select at least one Telegram chat." });
+  if (input.length > 20) return res.status(400).json({ error: "A maximum of 20 chats can be queued per job." });
+  if (!req.body.includeImages && !req.body.includeVideos) return res.status(400).json({ error: "Choose images, videos, or both." });
+  for (const chat of chats) {
+    if (!(await resolveDialog(chat.id))) return res.status(404).json({ error: "A selected chat could not be found: " + chat.title });
+  }
+  const existing = await pool.query("SELECT id FROM cloud_export_jobs WHERE status IN ('scanning','uploading') LIMIT 1");
+  if (existing.rowCount) return res.status(409).json({ error: "A cloud export is already running." });
+  const id = crypto.randomUUID();
+  await pool.query(
+    "INSERT INTO cloud_export_jobs (id, chats, include_images, include_videos) VALUES ($1,$2::jsonb,$3,$4)",
+    [id, JSON.stringify(chats), Boolean(req.body.includeImages), Boolean(req.body.includeVideos)]
+  );
+  res.status(202).json({ jobId: id, status: "scanning", message: "Cloud export queued. The scheduled Worker will process it." });
+});
+
+app.get("/api/cloud-queue/status", async (_req, res) => {
+  const jobs = await pool.query(
+    "SELECT id, status, created_at, updated_at, last_error FROM cloud_export_jobs ORDER BY created_at DESC LIMIT 5"
+  );
+  const output = [];
+  for (const job of jobs.rows) {
+    const counts = await pool.query(
+      "SELECT status, COUNT(*)::int AS count FROM cloud_export_tasks WHERE job_id=$1 GROUP BY status",
+      [job.id]
+    );
+    output.push({ ...job, counts: Object.fromEntries(counts.rows.map(row => [row.status, Number(row.count)])) });
+  }
+  res.json({ jobs: output });
+});
+
+app.post("/api/cloud-worker/tick", async (_req, res) => {
+  if (!requireTelegram(res)) return;
+  try {
+    const result = await cloudQueueTick();
+    res.status(202).json(result);
+  } catch (err) {
+    console.error("Cloud queue tick failed:", String(err && err.message || "unknown error").slice(0, 160));
+    res.status(502).json({ error: "Cloud queue tick failed." });
   }
 });
 

@@ -1,0 +1,9 @@
+name = "mini-telegram-cloud-waker"
+main = "cloudflare-worker.js"
+compatibility_date = "2026-12-18"
+
+[vars]
+BACKEND_URL = "https://mini-telegram-backend.enzonic.dev"
+
+[triggers]
+crons = ["* * * * *"]
