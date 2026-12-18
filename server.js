@@ -10,7 +10,7 @@ const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const INSTANCE_ID = crypto.randomUUID();
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-18-udrop-integration-v10";
+const DEPLOYMENT_VERSION = "2026-12-18-udrop-integration-v11";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
@@ -342,6 +342,36 @@ app.get("/", (_req, res) => res.json({
 }));
 app.get("/health", (_req, res) => res.json({ status: "ok", deploymentVersion: DEPLOYMENT_VERSION, databaseReady }));
 
+async function readTelegramLockHolders() {
+  if (!pool) return [];
+  const value = BigInt(TELEGRAM_LOCK_KEY);
+  const high = Number((value >> 32n) & 0xffffffffn);
+  const low = Number(value & 0xffffffffn);
+  const result = await pool.query(`
+    SELECT l.pid,
+           a.application_name,
+           a.client_addr::text AS client_addr,
+           a.backend_start::text AS backend_start,
+           a.state
+      FROM pg_locks l
+      LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+     WHERE l.locktype = 'advisory'
+       AND l.granted = TRUE
+       AND l.classid = $1::oid
+       AND l.objid = $2::oid
+       AND l.objsubid = 1
+     ORDER BY a.backend_start ASC
+     LIMIT 5
+  `, [String(high), String(low)]);
+  return result.rows.map(row => ({
+    pid: Number(row.pid),
+    applicationName: String(row.application_name || ""),
+    clientAddress: row.client_addr || null,
+    backendStart: row.backend_start || null,
+    state: row.state || null
+  }));
+}
+
 app.get("/api/telegram-check", async (_req, res) => {
   let databaseConnected = false;
   let recoveryError = null;
@@ -360,8 +390,12 @@ app.get("/api/telegram-check", async (_req, res) => {
       } catch {}
     }
   }
+  let telegramLockHolders = [];
+  try { telegramLockHolders = await readTelegramLockHolders(); } catch {}
   res.json({
     deploymentVersion: DEPLOYMENT_VERSION,
+    instanceId: INSTANCE_ID,
+    telegramLockHolders,
     teleproto: typeof TelegramClient === "function",
     stringSessions: typeof StringSession === "function",
     credentialsConfigured: credentialsValid(),
