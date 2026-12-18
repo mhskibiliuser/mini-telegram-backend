@@ -10,7 +10,7 @@ const app = express();
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const INSTANCE_ID = crypto.randomUUID();
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://mini-telegram.hatchable.site";
-const DEPLOYMENT_VERSION = "2026-12-18-udrop-integration-v11";
+const DEPLOYMENT_VERSION = "2026-12-18-auto-upload-v12";
 
 app.disable("x-powered-by");
 const allowedFrontendOrigins = new Set([
