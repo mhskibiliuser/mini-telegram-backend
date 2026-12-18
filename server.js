@@ -920,7 +920,7 @@ async function cloudQueueTick() {
     // Never automatically retry a task whose transfer process vanished: UDrop
     // may have accepted the file before the backend lost its response.
     await pool.query(
-      "UPDATE cloud_export_tasks SET status='uncertain', error='Transfer worker stopped before confirming the result; check UDrop before retrying.' WHERE status='processing' AND claimed_at < NOW() - INTERVAL '30 minutes'"
+      "UPDATE cloud_export_tasks SET status='uncertain', error='Transfer worker stopped before confirming the result; check UDrop before retrying.' WHERE status='processing' AND claimed_at < NOW() - INTERVAL '6 hours'"
     );
     const jobs = await pool.query(
       "SELECT * FROM cloud_export_jobs WHERE status IN ('scanning','uploading') ORDER BY created_at ASC LIMIT 1"
