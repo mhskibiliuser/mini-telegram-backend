@@ -861,8 +861,8 @@ async function scanCloudJobPage(job) {
   }
   for (const item of found) {
     await pool.query(
-      \`INSERT INTO cloud_export_tasks (job_id, peer, chat_name, message_id, message_date, media_type)
-       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (job_id, peer, message_id) DO NOTHING\`,
+      `INSERT INTO cloud_export_tasks (job_id, peer, chat_name, message_id, message_date, media_type)
+       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (job_id, peer, message_id) DO NOTHING`,
       [job.id, item.peer, item.chatName, item.messageId, item.date, item.type]
     );
   }
@@ -926,7 +926,7 @@ async function cloudQueueTick() {
       await scanCloudJobPage(job);
     }
     if (!cloudTaskBusy) {
-      const claimed = await pool.query(\`
+      const claimed = await pool.query(`
         UPDATE cloud_export_tasks
            SET status='processing', claimed_at=NOW(), error=NULL
          WHERE id = (
@@ -936,7 +936,7 @@ async function cloudQueueTick() {
             FOR UPDATE SKIP LOCKED LIMIT 1
          )
         RETURNING *
-      \`, [job.id]);
+      `, [job.id]);
       if (claimed.rows[0]) {
         cloudTaskBusy = true;
         setImmediate(() => processCloudTask(claimed.rows[0]).catch(err => {
